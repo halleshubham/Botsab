@@ -45,6 +45,7 @@ services:
       UPLOADS_DIR: /app/uploads
       UPLOADS_RETENTION_DAYS: ${UPLOADS_RETENTION_DAYS:-7}
       TIMEZONE: ${TIMEZONE:-Asia/Kolkata}
+      WA_VERSION: ${WA_VERSION:-}
     volumes:
       - sessions_data:/app/sessions
       - uploads_data:/app/uploads
