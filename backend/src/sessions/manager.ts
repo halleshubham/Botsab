@@ -1,7 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   WASocket,
   Browsers,
@@ -18,6 +17,7 @@ import { db } from "../db/index.js";
 import { enrichMessage, normalizeJid } from "../services/incoming.js";
 import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
+import { resolveWaVersion } from "./waVersion.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 
@@ -92,7 +92,8 @@ class SessionManager {
     await fs.mkdir(sessionsDir, { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionsDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const { version, source: versionSource } = await resolveWaVersion();
+    logger.info({ instanceId, waVersion: version.join("."), versionSource }, "Connecting instance");
 
     // Build a proxy agent if the instance has one configured
     const instanceRow = await db("instances").where({ id: instanceId }).select("proxy_url").first();

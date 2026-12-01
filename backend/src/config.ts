@@ -25,4 +25,7 @@ export const config = {
   appUrl: process.env.APP_URL ?? "http://localhost:5173",
   // IANA timezone for campaign send-hour windows and daily limits
   timezone: process.env.TIMEZONE || "Asia/Kolkata",
+  // Pin the WhatsApp Web version announced on connect, e.g. "2.3000.1056643362".
+  // Empty = use the version WhatsApp Web currently serves.
+  waVersion: process.env.WA_VERSION ?? "",
 };
