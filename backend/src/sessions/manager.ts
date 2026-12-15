@@ -77,6 +77,10 @@ type WAMsgKey = { remoteJid: string; id: string; fromMe: boolean; participant?: 
 
 class SessionManager {
   private sessions = new Map<InstanceId, SessionMeta>();
+  // Connects in progress: a second connect for the same instance (restore at
+  // startup, the Connect button, the reconnect timer) waits for this one
+  // instead of opening another socket with the same login
+  private opening = new Map<InstanceId, Promise<void>>();
   private listeners = new Map<InstanceId, Set<(event: string, data: object) => void>>();
   private lastMsgKeys = new Map<InstanceId, Map<string, WAMsgKey>>();
   private groupMetaCache = new Map<InstanceId, Map<string, object>>();
@@ -86,6 +90,15 @@ class SessionManager {
   }
 
   async createSession(userId: string, instanceId: InstanceId): Promise<void> {
+    if (this.sessions.has(instanceId)) return;
+    const inProgress = this.opening.get(instanceId);
+    if (inProgress) return inProgress;
+    const opening = this.openSession(userId, instanceId).finally(() => this.opening.delete(instanceId));
+    this.opening.set(instanceId, opening);
+    return opening;
+  }
+
+  private async openSession(userId: string, instanceId: InstanceId): Promise<void> {
     if (this.sessions.has(instanceId)) return;
 
     const sessionsDir = this.sessionDir(instanceId);
@@ -121,8 +134,13 @@ class SessionManager {
       syncFullHistory: false,
       generateHighQualityLinkPreview: false,
       cachedGroupMetadata: async (jid) => groupCache.get(jid) as Awaited<ReturnType<typeof socket.groupMetadata>> | undefined,
-      // Required for Baileys to handle group encryption retries
-      getMessage: async () => ({ conversation: "" }),
+      // Retry resends: when a recipient can't decrypt a message we sent,
+      // Baileys sends it again from its in-memory cache of recent sends, kept
+      // larger than the default (256) so bulk campaigns stay covered.
+      recentMessageCache: { maxMessages: 1000 },
+      // Botsab keeps no message store, so it answers "don't have it": an empty
+      // placeholder would be resent as a blank message
+      getMessage: async () => undefined,
       ...(proxyAgent ? { agent: proxyAgent, fetchAgent: proxyAgent } : {}),
     });
 
@@ -137,10 +155,23 @@ class SessionManager {
 
     this.sessions.set(instanceId, meta);
 
+    // Only the instance's current socket may change its state. An older one
+    // (disconnected, logged out or replaced) must not delete or overwrite the
+    // live session, or the dashboard shows "connected" while sends find no session.
+    const isCurrent = () => this.sessions.get(instanceId) === meta;
+
     socket.ev.on("creds.update", saveCreds);
 
     socket.ev.on("connection.update", async (update) => {
       const { connection, lastDisconnect, qr } = update;
+
+      if (!isCurrent()) {
+        if (connection === "open") {
+          try { socket.end(undefined); } catch {}
+        }
+        if (connection === "close") meta.presenceActive = false;
+        return;
+      }
 
       if (qr) {
         meta.qr = qr;
@@ -180,9 +211,13 @@ class SessionManager {
         logger.info({ instanceId, statusCode, shouldReconnect }, "Instance disconnected");
 
         if (shouldReconnect) {
+          // "Replaced" means another client took over this login (e.g. the
+          // previous container during a deploy): back off so the two don't
+          // keep kicking each other off
+          const delay = statusCode === DisconnectReason.connectionReplaced ? 30_000 : 5_000;
           setTimeout(() => this.createSession(userId, instanceId).catch((err) => {
             logger.error({ instanceId, err }, "Reconnection failed");
-          }), 5_000);
+          }), delay);
         } else {
           await fs.rm(sessionsDir, { recursive: true, force: true });
         }
@@ -318,10 +353,11 @@ class SessionManager {
     const meta = this.sessions.get(instanceId);
     if (!meta) return;
     meta.presenceActive = false;
+    // Unregister first, so the socket's own close event doesn't reconnect it
+    this.sessions.delete(instanceId);
     try {
       await meta.socket.logout();
     } catch {}
-    this.sessions.delete(instanceId);
     this.lastMsgKeys.delete(instanceId);
     this.groupMetaCache.delete(instanceId);
     messageBuffer.clear(instanceId);
@@ -335,10 +371,11 @@ class SessionManager {
     const meta = this.sessions.get(instanceId);
     if (!meta) return;
     meta.presenceActive = false;
+    // Unregister first, so the socket's own close event doesn't reconnect it
+    this.sessions.delete(instanceId);
     try {
       await meta.socket.end(undefined);
     } catch {}
-    this.sessions.delete(instanceId);
     await this.syncStatus(instanceId, "disconnected");
   }
 
