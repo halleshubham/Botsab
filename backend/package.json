@@ -16,7 +16,7 @@
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "^7.2.2",
     "axios": "^1.6.7",
     "bcrypt": "^6.0.0",
     "dotenv": "^16.4.1",

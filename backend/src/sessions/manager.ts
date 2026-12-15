@@ -134,8 +134,13 @@ class SessionManager {
       syncFullHistory: false,
       generateHighQualityLinkPreview: false,
       cachedGroupMetadata: async (jid) => groupCache.get(jid) as Awaited<ReturnType<typeof socket.groupMetadata>> | undefined,
-      // Required for Baileys to handle group encryption retries
-      getMessage: async () => ({ conversation: "" }),
+      // Retry resends: when a recipient can't decrypt a message we sent,
+      // Baileys sends it again from its in-memory cache of recent sends, kept
+      // larger than the default (256) so bulk campaigns stay covered.
+      recentMessageCache: { maxMessages: 1000 },
+      // Botsab keeps no message store, so it answers "don't have it": an empty
+      // placeholder would be resent as a blank message
+      getMessage: async () => undefined,
       ...(proxyAgent ? { agent: proxyAgent, fetchAgent: proxyAgent } : {}),
     });
 
