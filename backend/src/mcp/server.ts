@@ -123,7 +123,7 @@ export function createBotsabMcpServer(userId: string): McpServer {
       filename: z.string().optional().describe("Filename (for document)"),
       mimetype: z.string().optional().describe("MIME type (for document)"),
       ptt: z.boolean().optional().describe("Push-to-talk audio (for audio)"),
-      markRead: z.boolean().optional().describe("After sending, mark this chat read (it shows read on the phone; its unread count becomes 0)"),
+      markRead: z.boolean().optional().describe("After sending, mark this chat read (it shows read on the phone; its unread count becomes 0). Default true; false leaves the chat as it is"),
     },
     async ({ instanceId, to, type, text, url, caption, filename, mimetype, ptt, markRead }) => {
       try {
@@ -161,7 +161,7 @@ export function createBotsabMcpServer(userId: string): McpServer {
           content as Parameters<typeof meta.socket.sendMessage>[1]
         );
         const ts = result?.messageTimestamp;
-        const read = markRead && result?.key?.id
+        const read = (markRead ?? true) && result?.key?.id
           ? await markReadAfterReply(instanceId, jid, {
               remoteJid: result.key.remoteJid ?? jid, id: result.key.id,
               timestamp: !ts ? null : typeof ts === "number" ? ts : Number(ts.toString()),
