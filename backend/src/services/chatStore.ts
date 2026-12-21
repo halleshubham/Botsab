@@ -84,7 +84,8 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
         unread_count: trx.raw("CASE WHEN GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) = 0 THEN LEAST(chats.unread_count, excluded.unread_count) ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
         unread_changed_at: trx.raw("GREATEST(chats.unread_changed_at, excluded.unread_changed_at)"),
         unread_version: trx.raw("GREATEST(chats.unread_version, excluded.unread_version) + 1"),
-        unread_reset_version: trx.raw("GREATEST(chats.unread_reset_version, excluded.unread_reset_version)"),
+        // two rows' counters can't be compared: a fold counts as a reset
+        unread_reset_version: trx.raw("GREATEST(chats.unread_version, excluded.unread_version) + 1"),
         last_read_at: trx.raw("GREATEST(chats.last_read_at, excluded.last_read_at)"),
         name: trx.raw("COALESCE(chats.name, excluded.name)"),
         last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
@@ -149,7 +150,9 @@ export async function upsertSyncedChats(
     // A sync that knows of a newer message than ours doesn't say which one:
     // forget the older message's key rather than pair it with the newer time
     // (the preview text stays: it's still the newest text we know)
-    const newer = "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)";
+    // (history only: chats.upsert also moves the time for reactions and the like,
+    // which leave the last real message - and its key - unchanged)
+    const newer = source === "history" ? "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)" : "FALSE";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
@@ -293,7 +296,7 @@ export async function markChatsRead(instanceId: string, readPerChat: Record<stri
         unread_changed_at: nowS(),
         unread_version: db.raw("unread_version + 1"),
         unread_reset_version: db.raw("unread_version + 1"),
-        last_read_at: nowS(),
+        // last_read_at stays: only a whole-chat read moves it
         updated_at: new Date(),
       });
   }
@@ -352,7 +355,8 @@ export async function listChats(instanceId: string, opts: { unread: boolean; typ
             fromMe: r.last_message_from_me,
             timestamp: Number(r.last_message_at),
             // ready for POST /messages/read (null until a message is seen after linking)
-            key: r.last_message_id
+            // a group message from someone else needs its sender to be read
+            key: r.last_message_id && (!r.is_group || r.last_message_from_me || r.last_message_participant)
               ? { remoteJid: r.last_message_key_jid ?? r.jid, id: r.last_message_id, fromMe: !!r.last_message_from_me, ...(r.last_message_participant ? { participant: r.last_message_participant } : {}) }
               : null,
           }

@@ -15,6 +15,8 @@ export type ChatReadResult = {
   receiptsSent: number;
   receiptsMissing: number;
   syncError?: string;
+  /** the person's other chat row (LID or number), if marking it read failed */
+  otherSyncErrors?: string[];
   receiptError?: string;
 };
 
@@ -52,13 +54,19 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   // Read receipts for the newest unread messages still in memory. The buffer
   // is keyed by the chat ID WhatsApp used, which may be either form.
   const forms = new Set<string>([waJid, jid, ...rows.flatMap((r) => [r.jid, r.last_message_key_jid].filter(Boolean))]);
+  if (!isGroup) {
+    // their messages may be addressed by either form, whatever the last one used
+    const other = chat.jid.endsWith("@lid") ? await ids.pnForLid(chat.jid).catch(() => null) : await ids.lidForPn(chat.jid).catch(() => null);
+    if (other) forms.add(other.endsWith("@lid") ? other.split(":")[0].replace(/@.*/, "") + "@lid" : toPnJid(other) ?? other);
+  }
   const candidates = new Map<string, { at: number; key: { remoteJid: string; id: string; fromMe: false; participant?: string } }>();
-  // only messages after the chat was last read (the buffer also holds read ones)
-  const readUpTo = Math.max(0, ...rows.map((r) => Number(r.last_read_at ?? 0)));
+  // only messages that reached Botsab after the chat was last read as a whole
+  // (the buffer also holds read ones; arrival time, so late-delivered older messages count)
+  const readUpToMs = Math.max(0, ...rows.map((r) => Number(r.last_read_at ?? 0))) * 1000;
   for (const form of forms) {
-    for (const m of messageBuffer.latestIncoming(instanceId, form, want)) {
+    for (const { item: m, receivedAt } of messageBuffer.latestIncoming(instanceId, form, want)) {
       if (isGroup && !m.senderId) continue; // a group receipt needs the sender
-      if ((m.timestamp ?? 0) <= readUpTo) continue;
+      if (receivedAt <= readUpToMs) continue;
       candidates.set(m.id, { at: m.timestamp ?? 0, key: { remoteJid: form, id: m.id, fromMe: false, ...(isGroup ? { participant: m.senderId } : {}) } });
     }
   }
@@ -80,6 +88,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   let syncedToPhone = false;
   let syncMode: "message" | "timeRange" | undefined;
   let syncError: string | undefined;
+  const otherSyncErrors: string[] = [];
   const cleared: typeof rows = [];
   for (const r of rows) {
     if (!r.last_message_at) {
@@ -105,7 +114,9 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
         syncMode = Array.isArray(lastMessages) ? "message" : "timeRange";
       }
     } catch (err) {
-      syncError = err instanceof Error ? err.message : String(err);
+      const message = err instanceof Error ? err.message : String(err);
+      if (r === chat) syncError = message;
+      else otherSyncErrors.push(`${r.jid}: ${message}`);
       logger.warn({ instanceId, chat: rowJid, err }, "Could not mark chat read on WhatsApp");
     }
   }
@@ -114,11 +125,12 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   // The chat counts as read only once WhatsApp marked it read (receipts alone
   // don't make the phone show it read). With no known message there is nothing
   // to tell WhatsApp, and the chat is only cleared here.
+  // rows WhatsApp did mark read are cleared either way
+  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
   if (chat.last_message_at && !syncedToPhone) {
     throw new AppError(502, `WhatsApp did not mark the chat read: ${syncError}` + (receiptsSent ? ` (${receiptsSent} read receipts were sent)` : ""));
   }
 
-  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
   return {
     jid: chat.jid,
     unreadBefore: want,
@@ -130,6 +142,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     // unread messages older than Botsab's memory get no blue tick, but the chat still reads as read
     receiptsMissing: Math.max(want - receiptsSent, 0),
     ...(syncError ? { syncError } : {}),
+    ...(otherSyncErrors.length ? { otherSyncErrors } : {}),
     ...(receiptError ? { receiptError } : {}),
   };
 }
