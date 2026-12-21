@@ -21,8 +21,11 @@ const digits = (s: unknown) => String(s ?? "").replace(/\D/g, "");
 const phoneOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? digits(jid.split("@")[0].split(":")[0]) : null);
 const nowS = () => Math.floor(Date.now() / 1000);
 
-/** Looks up the phone-number JID behind a LID (Baileys' LID mapping store). */
-export type PnResolver = (lid: string) => Promise<string | null>;
+/** Baileys' LID mapping store, both ways (local lookups only). */
+export type IdResolver = {
+  pnForLid?: (lid: string) => Promise<string | null>;
+  lidForPn?: (pn: string) => Promise<string | null>;
+};
 
 /** "9198…", "9198…:3@s.whatsapp.net" or "9198…@s.whatsapp.net" → "9198…@s.whatsapp.net" */
 export function toPnJid(pn: string | null | undefined): string | null {
@@ -52,10 +55,16 @@ export function combineUnread(a: number | undefined, b: number): number {
  * Baileys' LID mapping), so a person is one chat. A row kept under the LID
  * before the mapping was known is folded into it.
  */
-export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, resolve?: PnResolver): Promise<string> {
+export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver): Promise<string> {
+  if (jid.endsWith("@s.whatsapp.net")) {
+    // a row kept under this person's LID before the mapping was known
+    const lid = ids?.lidForPn ? await ids.lidForPn(jid).catch(() => null) : null;
+    if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lid.split(":")[0].replace(/@.*/, "") + "@lid", jid);
+    return jid;
+  }
   if (!jid.endsWith("@lid")) return jid;
   let pnJid = toPnJid(pn);
-  if (!pnJid && resolve) pnJid = toPnJid(await resolve(jid).catch(() => null));
+  if (!pnJid && ids?.pnForLid) pnJid = toPnJid(await ids.pnForLid(jid).catch(() => null));
   if (!pnJid) return jid;
   await foldAlias(instanceId, jid, pnJid);
   return pnJid;
@@ -99,12 +108,17 @@ const toSeconds = (t: SyncedChat["conversationTimestamp"]) =>
  * replaces our count only if the count never changed live, or the sync knows
  * of a newer message than we do.
  */
-export async function upsertSyncedChats(instanceId: string, chats: SyncedChat[], resolve?: PnResolver): Promise<void> {
+export async function upsertSyncedChats(
+  instanceId: string,
+  chats: SyncedChat[],
+  ids?: IdResolver,
+  source: "history" | "upsert" = "history"
+): Promise<void> {
   // One row per chat (a person may appear under both IDs in one batch)
   const byJid = new Map<string, { jid: string; name: string | null; unread?: number; archived?: boolean; at: number | null }>();
   for (const c of chats) {
     if (!isListableChat(c.id)) continue;
-    const jid = await canonicalChatId(instanceId, c.id, c.pnJid, resolve);
+    const jid = await canonicalChatId(instanceId, c.id, c.pnJid, ids);
     const at = toSeconds(c.conversationTimestamp);
     const prev = byJid.get(jid);
     byJid.set(jid, {
@@ -131,9 +145,12 @@ export async function upsertSyncedChats(instanceId: string, chats: SyncedChat[],
       updated_at: db.raw("excluded.updated_at"),
     };
     if (hasUnread) {
-      merge.unread_count = db.raw(
-        "CASE WHEN chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.unread_count ELSE chats.unread_count END"
-      );
+      merge.unread_count = source === "history"
+        // a total from WhatsApp, unless we changed it live since (and it knows of no newer message)
+        ? db.raw("CASE WHEN chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.unread_count ELSE chats.unread_count END")
+        // chats.upsert outside history sync: Baileys' event buffer may have built
+        // the count from new-message increments, so it can raise ours, never lower it
+        : db.raw("CASE WHEN excluded.unread_count > 0 THEN GREATEST(chats.unread_count, excluded.unread_count) ELSE chats.unread_count END");
     }
     if (hasArchived) merge.archived = db.raw("excluded.archived");
     const rows = list.map((c) => ({
@@ -156,10 +173,10 @@ export async function upsertSyncedChats(instanceId: string, chats: SyncedChat[],
 type ChatChange = { id?: string | null; unreadCount?: number | null; archived?: boolean | null; name?: string | null };
 
 /** chats.update: unread count changes are applied atomically in SQL, so concurrent events add up. */
-export async function applyChatUpdates(instanceId: string, updates: ChatChange[], resolve?: PnResolver): Promise<void> {
+export async function applyChatUpdates(instanceId: string, updates: ChatChange[], ids?: IdResolver): Promise<void> {
   for (const u of updates) {
     if (!isListableChat(u.id)) continue;
-    const jid = await canonicalChatId(instanceId, u.id, null, resolve);
+    const jid = await canonicalChatId(instanceId, u.id, null, ids);
     const change = u.unreadCount;
     const counted = change !== null && change !== undefined;
     const merge: Record<string, unknown> = { updated_at: new Date() };
@@ -190,12 +207,12 @@ export async function recordMessage(
     chat: string; chatAlt?: string | null; isGroup: boolean; text: string | null; fromMe: boolean; timestamp: number | null;
     senderName?: string | null; senderPhone?: string | null;
   },
-  resolve?: PnResolver
+  ids?: IdResolver
 ): Promise<void> {
   if (!isListableChat(m.chat)) return;
   // the chat's phone-number JID: the message's alternate ID, or (from them) the sender's number
   const pn = m.isGroup ? null : m.chatAlt ?? (!m.fromMe ? m.senderPhone : null);
-  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, resolve);
+  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids);
   const at = m.timestamp ?? nowS();
   // A direct chat is named after the other person: their pushName, only from their own messages
   const name = !m.isGroup && !m.fromMe ? m.senderName ?? null : null;
@@ -217,24 +234,25 @@ export async function recordMessage(
 }
 
 /** Both forms of each chat's ID, so a read or delete reaches the row whichever form it is stored under. */
-async function bothForms(instanceId: string, jids: string[], resolve?: PnResolver): Promise<string[]> {
+async function bothForms(instanceId: string, jids: string[], ids?: IdResolver): Promise<string[]> {
   const all = new Set<string>();
   for (const j of jids) {
     all.add(j);
-    if (j.endsWith("@lid")) all.add(await canonicalChatId(instanceId, j, null, resolve));
+    // LID -> its phone-number chat; phone number -> folds a row kept under its LID
+    all.add(await canonicalChatId(instanceId, j, null, ids));
   }
   return [...all];
 }
 
-export async function markChatsRead(instanceId: string, jids: string[], resolve?: PnResolver): Promise<void> {
+export async function markChatsRead(instanceId: string, jids: string[], ids?: IdResolver): Promise<void> {
   if (jids.length === 0) return;
-  await db("chats").where({ instance_id: instanceId }).whereIn("jid", await bothForms(instanceId, jids, resolve))
+  await db("chats").where({ instance_id: instanceId }).whereIn("jid", await bothForms(instanceId, jids, ids))
     .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
 }
 
-export async function deleteChats(instanceId: string, jids?: string[], resolve?: PnResolver): Promise<void> {
+export async function deleteChats(instanceId: string, jids?: string[], ids?: IdResolver): Promise<void> {
   const q = db("chats").where({ instance_id: instanceId });
-  if (jids) q.whereIn("jid", await bothForms(instanceId, jids, resolve));
+  if (jids) q.whereIn("jid", await bothForms(instanceId, jids, ids));
   await q.delete();
 }
 
@@ -247,10 +265,14 @@ export async function listChats(instanceId: string, opts: { unread: boolean; typ
     return q;
   };
   const rowsQ = base()
-    .leftJoin("whatsapp_contacts as wc", function () {
-      this.on("wc.instance_id", "=", "c.instance_id").andOn("wc.phone_number", "=", "c.phone");
-    })
-    .select("c.*", "wc.name as contact_name", "wc.notify as contact_notify")
+    // one contact row per number (older rows may store a device-suffixed JID for the same number)
+    .joinRaw(`LEFT JOIN LATERAL (
+      SELECT name, notify FROM whatsapp_contacts w
+      WHERE w.instance_id = c.instance_id AND w.phone_number = c.phone
+      ORDER BY (w.name IS NULL), w.updated_at DESC NULLS LAST
+      LIMIT 1
+    ) wc ON true`)
+    .select("c.*", db.raw("wc.name AS contact_name"), db.raw("wc.notify AS contact_notify"))
     .orderByRaw("c.last_message_at DESC NULLS LAST")
     .limit(opts.limit);
   if (opts.unread) rowsQ.whereNot("c.unread_count", 0);

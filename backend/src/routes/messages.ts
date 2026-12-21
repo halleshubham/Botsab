@@ -12,6 +12,7 @@ import pino from "pino";
 import { assertDownloadableMedia, describeMedia, quotedOption } from "../services/incoming.js";
 import { messageBuffer, MAX_MESSAGES_PER_CHAT } from "../services/messageBuffer.js";
 import { markChatsRead } from "../services/chatStore.js";
+import { logger } from "../utils/logger.js";
 
 const router = Router({ mergeParams: true });
 
@@ -248,8 +249,11 @@ router.post("/read", async (req: Request, res: Response) => {
   }
 
   await meta.socket.readMessages(keys);
-  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))],
-    (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid));
+  // the chat list follows; the response depends only on WhatsApp's read
+  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))], {
+    pnForLid: (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid),
+    lidForPn: (pn) => meta.socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
+  }).catch((err) => logger.warn({ instanceId: req.params.instanceId, err }, "Could not update chat list after read"));
   res.json({ success: true });
 });
 

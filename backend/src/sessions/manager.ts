@@ -77,6 +77,13 @@ async function runPresenceCycle(meta: SessionMeta): Promise<void> {
 // sender to fire a real readMessages() call that syncs across devices.
 type WAMsgKey = { remoteJid: string; id: string; fromMe: boolean; participant?: string };
 
+// Logout: clear the chat list now, and again shortly after, in case writes
+// from the closing socket that were already in flight land after the first delete
+function clearChatsAfterLogout(instanceId: InstanceId) {
+  deleteChats(instanceId).catch(() => {});
+  setTimeout(() => deleteChats(instanceId).catch(() => {}), 10_000).unref();
+}
+
 class SessionManager {
   private sessions = new Map<InstanceId, SessionMeta>();
   // Connects in progress: a second connect for the same instance (restore at
@@ -161,8 +168,11 @@ class SessionManager {
     // (disconnected, logged out or replaced) must not delete or overwrite the
     // live session, or the dashboard shows "connected" while sends find no session.
     const isCurrent = () => this.sessions.get(instanceId) === meta;
-    // The phone number behind a LID, from Baileys' mapping store
-    const pnForLid = (lid: string) => socket.signalRepository.lidMapping.getPNForLID(lid);
+    // Phone number <-> LID, from Baileys' mapping store (no network lookups)
+    const ids = {
+      pnForLid: (lid: string) => socket.signalRepository.lidMapping.getPNForLID(lid),
+      lidForPn: (pn: string) => socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
+    };
 
     socket.ev.on("creds.update", saveCreds);
 
@@ -223,7 +233,7 @@ class SessionManager {
             logger.error({ instanceId, err }, "Reconnection failed");
           }), delay);
         } else {
-          await deleteChats(instanceId).catch(() => {});
+          clearChatsAfterLogout(instanceId);
           await fs.rm(sessionsDir, { recursive: true, force: true });
         }
       }
@@ -239,6 +249,7 @@ class SessionManager {
         const item = toContextMessage(msg, botIds);
         if (item) {
           messageBuffer.add(instanceId, chat, item);
+          if (!isCurrent()) continue; // logged out / replaced: don't recreate its chat list
           // Chat list: last message, and the chat's name/phone when we learn them
           recordMessage(instanceId, {
             chat,
@@ -249,7 +260,7 @@ class SessionManager {
             timestamp: item.timestamp,
             senderName: item.senderName,
             senderPhone: item.senderPhone,
-          }, pnForLid).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
+          }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }
 
@@ -336,16 +347,20 @@ class SessionManager {
     const logChatErr = (err: unknown) => logger.warn({ instanceId, err }, "Could not update chat list");
     socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
       await saveContacts(contacts ?? []);
-      await upsertSyncedChats(instanceId, chats ?? [], pnForLid).catch(logChatErr);
+      if (!isCurrent()) return;
+      await upsertSyncedChats(instanceId, chats ?? [], ids, "history").catch(logChatErr);
     });
     socket.ev.on("chats.upsert", async (chats) => {
-      await upsertSyncedChats(instanceId, chats, pnForLid).catch(logChatErr);
+      if (!isCurrent()) return;
+      await upsertSyncedChats(instanceId, chats, ids, "upsert").catch(logChatErr);
     });
     socket.ev.on("chats.update", async (updates) => {
-      await applyChatUpdates(instanceId, updates, pnForLid).catch(logChatErr);
+      if (!isCurrent()) return;
+      await applyChatUpdates(instanceId, updates, ids).catch(logChatErr);
     });
     socket.ev.on("chats.delete", async (jids) => {
-      await deleteChats(instanceId, jids, pnForLid).catch(logChatErr);
+      if (!isCurrent()) return;
+      await deleteChats(instanceId, jids, ids).catch(logChatErr);
     });
 
     socket.ev.on("contacts.update", async (updates) => {
@@ -386,7 +401,7 @@ class SessionManager {
     messageBuffer.clear(instanceId);
     await this.syncStatus(instanceId, "disconnected");
     if (purge) {
-      await deleteChats(instanceId).catch(() => {});
+      clearChatsAfterLogout(instanceId);
       await fs.rm(meta.sessionsDir, { recursive: true, force: true });
     }
   }
