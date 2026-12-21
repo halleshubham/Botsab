@@ -90,11 +90,16 @@ export class MessageBuffer {
     };
   }
 
-  /** Up to `n` of the chat's newest messages from others, newest first */
+  /** Up to `n` of the chat's newest messages from others (by message time), newest first */
   latestIncoming(instanceId: string, chatJid: string, n: number): ContextMessage[] {
     const list = this.fresh(this.chats.get(instanceId)?.get(chatJid) ?? []);
     if (n <= 0) return [];
-    return list.filter((e) => !e.item.fromMe).slice(-n).reverse().map((e) => e.item);
+    // by message time: history/offline messages can reach the buffer after newer live ones
+    return list
+      .filter((e) => !e.item.fromMe)
+      .sort((a, b) => (b.item.timestamp ?? 0) - (a.item.timestamp ?? 0))
+      .slice(0, n)
+      .map((e) => e.item);
   }
 
   clear(instanceId: string): void {

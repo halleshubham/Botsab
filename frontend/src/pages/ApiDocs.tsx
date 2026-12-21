@@ -359,7 +359,7 @@ function buildSections(ctx: CurlCtx): Section[] {
         },
         {
           method: "POST", path: "/instances/:instanceId/chats/:jid/read",
-          description: "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (it shows read on the phone too), sends read receipts for its unread messages Botsab still has in memory (24 h), and sets its unread count to 0. Use the jid from GET /chats. Returns syncedToPhone (with syncMode: "message" when synced with the last message\'s key, "timeRange" when only its time was known), receiptsSent and receiptsMissing; 502 if WhatsApp refused everything sent. A chat with no known message is only cleared in Botsab. GET /chats also returns lastMessage.id and lastMessage.key, which POST /messages/read takes as is.",
+          description: "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (it shows read on the phone too), sends read receipts for its unread messages Botsab still has in memory (24 h), and sets its unread count to 0. Use the jid from GET /chats. Returns syncedToPhone (with syncMode: message when synced with the last message's key, timeRange when only its time was known), receiptsSent and receiptsMissing; 502 if WhatsApp refused everything sent. A chat with no known message is only cleared in Botsab. GET /chats also returns lastMessage.id and lastMessage.key, which POST /messages/read takes as is.",
           curl: () => `curl -X POST "${b}/instances/${id}/chats/919876543210@s.whatsapp.net/read" \\\n  ${h}`,
         },
         {

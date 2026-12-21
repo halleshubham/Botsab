@@ -379,14 +379,24 @@ export async function findChatRows(instanceId: string, jid: string, ids?: IdReso
 }
 
 /**
- * The whole chat was read (POST /chats/:jid/read). Each row loses exactly the
- * count it had when the read started, so a message that arrived meanwhile
- * stays unread; a chat marked unread (-1) becomes read.
+ * The whole chat was read (POST /chats/:jid/read). Per row, against its state
+ * when the read started: unchanged -> 0; only new messages since -> just those
+ * stay unread; reset meanwhile (e.g. WhatsApp echoing our read) -> left as is.
  */
-export async function clearUnread(instanceId: string, rows: { jid: string; unread_count: number }[]): Promise<void> {
+export async function clearUnread(
+  instanceId: string,
+  rows: { jid: string; unread_count: number; unread_changed_at: number | string | null }[]
+): Promise<void> {
   for (const r of rows) {
+    const before = Math.max(r.unread_count, 0);
+    const at = r.unread_changed_at == null ? null : Number(r.unread_changed_at);
     await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
-      unread_count: db.raw("CASE WHEN unread_count <= 0 THEN 0 ELSE GREATEST(unread_count - ?, 0) END", [Math.max(r.unread_count, 0)]),
+      unread_count: db.raw(
+        `CASE WHEN unread_changed_at IS NOT DISTINCT FROM ?::bigint THEN 0
+              WHEN unread_count >= ? THEN unread_count - ?
+              ELSE unread_count END`,
+        [at, before, before]
+      ),
       unread_changed_at: nowS(),
       updated_at: new Date(),
     });

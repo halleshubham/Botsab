@@ -66,33 +66,44 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     }
   }
 
-  // Chat read on WhatsApp itself: the last message's key, or else its time.
-  // A group message from someone else needs its sender in the key.
+  // Chat read on WhatsApp itself, for each of the person's rows (normally one):
+  // the last message's key, or else its time. A group message from someone
+  // else needs its sender in the key.
   let syncedToPhone = false;
   let syncMode: "message" | "timeRange" | undefined;
   let syncError: string | undefined;
-  if (chat.last_message_at) {
-    const keyUsable = chat.last_message_id && (!isGroup || chat.last_message_from_me || chat.last_message_participant);
+  const cleared: typeof rows = [];
+  for (const r of rows) {
+    if (!r.last_message_at) {
+      cleared.push(r); // nothing WhatsApp could be told for this row
+      continue;
+    }
+    const rowJid: string = r.last_message_key_jid ?? r.jid;
+    const keyUsable = r.last_message_id && (!isGroup || r.last_message_from_me || r.last_message_participant);
     const lastMessages = keyUsable
       ? [{
           key: {
-            remoteJid: waJid, id: chat.last_message_id, fromMe: !!chat.last_message_from_me,
-            ...(chat.last_message_participant ? { participant: chat.last_message_participant } : {}),
+            remoteJid: rowJid, id: r.last_message_id, fromMe: !!r.last_message_from_me,
+            ...(r.last_message_participant ? { participant: r.last_message_participant } : {}),
           },
-          messageTimestamp: Number(chat.last_message_at),
+          messageTimestamp: Number(r.last_message_at),
         }]
-      : { lastMessageTimestamp: Number(chat.last_message_at), messages: [] };
+      : { lastMessageTimestamp: Number(r.last_message_at), messages: [] };
     try {
-      await meta.socket.chatModify({ markRead: true, lastMessages }, waJid);
-      syncedToPhone = true;
-      syncMode = Array.isArray(lastMessages) ? "message" : "timeRange";
+      await meta.socket.chatModify({ markRead: true, lastMessages }, rowJid);
+      cleared.push(r);
+      if (r === chat) {
+        syncedToPhone = true;
+        syncMode = Array.isArray(lastMessages) ? "message" : "timeRange";
+      }
     } catch (err) {
       syncError = err instanceof Error ? err.message : String(err);
-      logger.warn({ instanceId, chat: waJid, err }, "Could not mark chat read on WhatsApp");
+      logger.warn({ instanceId, chat: rowJid, err }, "Could not mark chat read on WhatsApp");
     }
-  } else {
-    syncError = "no message known for this chat yet";
   }
+  if (!chat.last_message_at && !syncError) syncError = "no message known for this chat yet";
+  // receipts alone (sync refused) still count as read for the rows they cover
+  if (!syncedToPhone && receiptsSent > 0 && !cleared.includes(chat)) cleared.push(chat);
 
   // WhatsApp refused everything we sent: leave the count. (With nothing to
   // send - no known message, none in memory - the chat is only cleared here.)
@@ -101,7 +112,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     throw new AppError(502, `WhatsApp did not accept the read: ${syncError ?? receiptError}`);
   }
 
-  await clearUnread(instanceId, rows.map((r) => ({ jid: r.jid, unread_count: r.unread_count })));
+  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_changed_at: r.unread_changed_at })));
   return {
     jid: chat.jid,
     unreadBefore: want,
