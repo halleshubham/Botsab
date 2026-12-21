@@ -225,6 +225,8 @@ export async function recordMessage(
     id?: string | null; participant?: string | null;
     /** our own message sent from the phone: replying means the chat was read */
     readsChat?: boolean;
+    /** a group's name (subject), when known */
+    groupName?: string | null;
   },
   ids?: IdResolver
 ): Promise<void> {
@@ -234,7 +236,7 @@ export async function recordMessage(
   const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids);
   const at = m.timestamp ?? nowS();
   // A direct chat is named after the other person: their pushName, only from their own messages
-  const name = !m.isGroup && !m.fromMe ? m.senderName ?? null : null;
+  const name = m.isGroup ? m.groupName ?? null : !m.fromMe ? m.senderName ?? null : null;
   await db("chats")
     .insert({
       instance_id: instanceId, jid: chat, phone: m.isGroup ? null : phoneOf(chat), name, is_group: m.isGroup, unread_count: 0,
@@ -398,4 +400,17 @@ export async function clearUnread(instanceId: string, jids: string[]): Promise<v
   if (jids.length === 0) return;
   await db("chats").where({ instance_id: instanceId }).whereIn("jid", jids)
     .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
+}
+
+/**
+ * Group names (subjects) onto the chat list: after connecting (all groups the
+ * account is in) and when a group is renamed or joined. Only rows already in
+ * the list are named; a group's next message adds it with its name.
+ */
+export async function setGroupNames(instanceId: string, groups: { id?: string | null; subject?: string | null }[]): Promise<void> {
+  for (const g of groups) {
+    if (!g.id || !g.id.endsWith("@g.us") || !g.subject) continue;
+    await db("chats").where({ instance_id: instanceId, jid: g.id }).whereRaw("name IS DISTINCT FROM ?", [g.subject])
+      .update({ name: g.subject, updated_at: new Date() });
+  }
 }
