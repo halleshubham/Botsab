@@ -261,7 +261,9 @@ router.post("/read", async (req: Request, res: Response) => {
     seen.add(id);
     readPerChat[k.remoteJid] = (readPerChat[k.remoteJid] ?? 0) + 1;
   }
-  await withChatLock(req.params.instanceId, () => markChatsRead(req.params.instanceId, readPerChat, {
+  // not awaited: the response depends only on WhatsApp's read, and the chat
+  // lock may be busy with a large history sync
+  void withChatLock(req.params.instanceId, () => markChatsRead(req.params.instanceId, readPerChat, {
     pnForLid: (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid),
     lidForPn: (pn) => meta.socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
   })).catch((err) => logger.warn({ instanceId: req.params.instanceId, err }, "Could not update chat list after read"));

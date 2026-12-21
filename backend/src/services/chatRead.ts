@@ -1,7 +1,7 @@
 import { AppError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { sessionManager } from "../sessions/manager.js";
-import { clearUnread, findChatRows, isListableChat, toPnJid, withChatLock } from "./chatStore.js";
+import { clearUnread, findChatRows, isListableChat, lidJidOf, toPnJid, withChatLock } from "./chatStore.js";
 import { messageBuffer } from "./messageBuffer.js";
 import { withTimeout } from "../utils/timeout.js";
 
@@ -42,8 +42,8 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     lidForPn: (pn: string) => lidMap.getLIDForPN(pn, { useUSync: false }),
   };
 
-  // inside the chat lock: the lookup may fold a LID row into the number row
-  const rows = await withChatLock(instanceId, () => findChatRows(instanceId, jid, ids));
+  // a read-only lookup (both of a person's rows, no merging): no lock needed
+  const rows = await findChatRows(instanceId, jid, ids);
   if (rows.length === 0) throw new AppError(404, "Chat not in the chat list (see GET /chats)");
   const chat = rows[0]; // the one with the newest message (a person may still have a LID row and a number row)
 
@@ -58,7 +58,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   if (!isGroup) {
     // their messages may be addressed by either form, whatever the last one used
     const other = chat.jid.endsWith("@lid") ? await ids.pnForLid(chat.jid).catch(() => null) : await ids.lidForPn(chat.jid).catch(() => null);
-    if (other) forms.add(other.endsWith("@lid") ? other.split(":")[0].replace(/@.*/, "") + "@lid" : toPnJid(other) ?? other);
+    if (other) forms.add(other.endsWith("@lid") ? lidJidOf(other) : toPnJid(other) ?? other);
   }
   const candidates = new Map<string, { at: number; key: { remoteJid: string; id: string; fromMe: false; participant?: string } }>();
   // only messages that reached Botsab after the chat was last read as a whole

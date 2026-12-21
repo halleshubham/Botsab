@@ -70,21 +70,27 @@ export function combineUnread(a: number | undefined, b: number): number {
  * Baileys' LID mapping), so a person is one chat. A row kept under the LID
  * before the mapping was known is folded into it.
  */
-export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver): Promise<string> {
+export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver, fold = true): Promise<string> {
+  // fold = merge a row kept under the other form into this one. Only callers
+  // holding the chat lock fold (withChatLock); others just resolve the ID.
   if (jid.endsWith("@s.whatsapp.net")) {
     jid = toPnJid(jid) ?? jid; // "9198…:3@s.whatsapp.net" (a device) is the same chat
+    if (!fold) return jid;
     // a row kept under this person's LID before the mapping was known
     const lid = ids?.lidForPn ? await ids.lidForPn(jid).catch(() => null) : null;
-    if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lid.split(":")[0].replace(/@.*/, "") + "@lid", jid);
+    if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lidJidOf(lid), jid);
     return jid;
   }
   if (!jid.endsWith("@lid")) return jid;
   let pnJid = toPnJid(pn);
   if (!pnJid && ids?.pnForLid) pnJid = toPnJid(await ids.pnForLid(jid).catch(() => null));
   if (!pnJid) return jid;
-  await foldAlias(instanceId, jid, pnJid);
+  if (fold) await foldAlias(instanceId, jid, pnJid);
   return pnJid;
 }
+
+/** "123:4@lid" -> "123@lid" */
+export const lidJidOf = (lid: string) => lid.split(":")[0].replace(/@.*/, "") + "@lid";
 
 async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Promise<void> {
   await db.transaction(async (trx) => {
@@ -260,7 +266,8 @@ export async function recordMessage(
   if (!isListableChat(m.chat)) return;
   // the chat's phone-number JID: the message's alternate ID, or (from them) the sender's number
   const pn = m.isGroup ? null : m.chatAlt ?? (!m.fromMe ? m.senderPhone : null);
-  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids);
+  // resolve only: recordMessage runs outside the chat lock, so it never folds rows
+  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids, false);
   const at = m.timestamp ?? nowS();
   // A direct chat is named after the other person: their pushName, only from their own messages
   const name = !m.isGroup && !m.fromMe ? m.senderName ?? null : null;
@@ -293,12 +300,18 @@ export async function recordMessage(
 }
 
 /** Both forms of each chat's ID, so a read or delete reaches the row whichever form it is stored under. */
-async function bothForms(instanceId: string, jids: string[], ids?: IdResolver): Promise<string[]> {
+async function bothForms(instanceId: string, jids: string[], ids?: IdResolver, fold = true): Promise<string[]> {
   const all = new Set<string>();
   for (const j of jids) {
     all.add(j);
     // LID -> its phone-number chat; phone number -> folds a row kept under its LID
-    all.add(await canonicalChatId(instanceId, j, null, ids));
+    const canonical = await canonicalChatId(instanceId, j, null, ids, fold);
+    all.add(canonical);
+    if (!fold && canonical.endsWith("@s.whatsapp.net") && ids?.lidForPn) {
+      // not folding: include the LID form so a row still kept under it is found
+      const lid = await ids.lidForPn(canonical).catch(() => null);
+      if (lid && lid.endsWith("@lid")) all.add(lidJidOf(lid));
+    }
   }
   return [...all];
 }
@@ -417,7 +430,8 @@ export function startChatsCleanup(): void {
 
 /** The chat's rows for this ID, under either of its forms, newest message first (empty if not in the list). */
 export async function findChatRows(instanceId: string, jid: string, ids?: IdResolver): Promise<Record<string, any>[]> {
-  const forms = await bothForms(instanceId, [jid], ids);
+  // read-only (no fold), so it needs no chat lock and never waits behind one
+  const forms = await bothForms(instanceId, [jid], ids, false);
   return db("chats").where({ instance_id: instanceId }).whereIn("jid", forms).orderByRaw("last_message_at DESC NULLS LAST");
 }
 
