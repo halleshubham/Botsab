@@ -14,6 +14,7 @@ import { logger } from "./utils/logger.js";
 import { requireApiKey } from "./auth/middleware.js";
 import { startUploadsCleanup } from "./services/uploadsCleanup.js";
 import { startChatsCleanup } from "./services/chatStore.js";
+import { startMessagesCleanup } from "./services/messageStore.js";
 
 import authRouter from "./routes/auth.js";
 import keysRouter from "./routes/keys.js";
@@ -145,6 +146,7 @@ app.listen(config.port, async () => {
   await restoreActiveSessions();
   startUploadsCleanup();
   startChatsCleanup();
+  startMessagesCleanup();
   logger.info({ port: config.port }, "Botsab API running");
 });
 

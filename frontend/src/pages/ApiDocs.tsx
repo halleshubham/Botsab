@@ -354,7 +354,7 @@ function buildSections(ctx: CurlCtx): Section[] {
       endpoints: [
         {
           method: "GET", path: "/instances/:instanceId/chats/:jid/messages",
-          description: "A chat\'s recent messages, oldest first (?limit=1..50, default 20), each with a key to quote in a reply or pass to POST /messages/read, plus the chat\'s unreadCount. Botsab keeps no message history in its database: these come from memory (the last 50 messages per chat, for 24 h, since Botsab last started), so older messages aren\'t available.",
+          description: "A chat\'s recent messages, oldest first (?limit=1..50, default 20), each with a key to quote in a reply or pass to POST /messages/read, plus the chat\'s unreadCount. Includes messages from before Botsab connected (synced from the phone). Botsab stores the last 50 messages per chat for 30 days (text and media details; media can be downloaded only for messages received since Botsab last started).",
           curl: () => `curl "${b}/instances/${id}/chats/919876543210@s.whatsapp.net/messages?limit=20" \\\n  ${h}`,
         },
         {

@@ -13,6 +13,10 @@ export const config = {
   // Chat list: chats with nothing unread and no activity for this many days are
   // removed hourly (they come back with their next message). 0 = keep all
   chatRetentionDays: parseInt(process.env.CHAT_RETENTION_DAYS ?? "90"),
+  // Message history per chat (GET /instances/:id/chats/:jid/messages): the
+  // newest N messages per chat, none older than the given days. 0 = don't store
+  messageHistoryPerChat: parseInt(process.env.MESSAGE_HISTORY_PER_CHAT ?? "50"),
+  messageRetentionDays: parseInt(process.env.MESSAGE_RETENTION_DAYS ?? "30"),
   rateLimitWindowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? "60000"),
   rateLimitMax: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS ?? "100"),
   webhookTimeoutMs: parseInt(process.env.WEBHOOK_TIMEOUT_MS ?? "10000"),

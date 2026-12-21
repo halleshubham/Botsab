@@ -21,8 +21,8 @@ router.get("/", async (req: Request, res: Response) => {
   res.json(await listChats(req.params.instanceId, { unread: q.unread, type: q.type, limit: q.limit, includeArchived: q.archived }));
 });
 
-// A chat's recent messages, oldest first (?limit=1..50, default 20), from
-// Botsab's in-memory buffer: last 50 per chat, 24 h, since it last started.
+// A chat's recent messages, oldest first (?limit=1..50, default 20): stored
+// history (MESSAGE_HISTORY_PER_CHAT per chat, MESSAGE_RETENTION_DAYS) plus memory.
 router.get("/:jid/messages", async (req: Request, res: Response) => {
   const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }).parse(req.query);
   const result = await chatMessages(req.params.instanceId, z.string().min(3).max(200).parse(req.params.jid), limit);

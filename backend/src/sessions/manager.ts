@@ -18,7 +18,8 @@ import { enrichMessage, normalizeJid } from "../services/incoming.js";
 import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
-import { applyChatUpdates, deleteChats, recordMessage, setGroupNames, upsertSyncedChats } from "../services/chatStore.js";
+import { applyChatUpdates, deleteChats, isListableChat, recordMessage, setGroupNames, upsertSyncedChats } from "../services/chatStore.js";
+import { saveHistory, saveMessages } from "../services/messageStore.js";
 import { saveContacts as saveContactsFor, updateContacts, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
@@ -252,6 +253,11 @@ class SessionManager {
         if (item) {
           messageBuffer.add(instanceId, chat, item);
           if (!isCurrent()) continue; // logged out / replaced: don't recreate its chat list
+          // Stored history (capped per chat), for GET /chats/:jid/messages
+          if (isListableChat(chat)) {
+            saveMessages(instanceId, chat, [{ item, participant: msg.key.participant ?? null }])
+              .catch((err) => logger.warn({ instanceId, err }, "Could not store message"));
+          }
           // Chat list: last message, and the chat's name/phone when we learn them
           recordMessage(instanceId, {
             chat,
@@ -367,11 +373,20 @@ class SessionManager {
       setGroupNames(instanceId, chats.filter((c) => c.id?.endsWith("@g.us")).map((c) => ({
         id: c.id, subject: (groupCache.get(c.id!) as { subject?: string } | undefined)?.subject,
       }))).catch(logChatErr);
-    socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
+    socket.ev.on("messaging-history.set", async ({ chats, contacts, messages }) => {
       await saveContacts(contacts ?? []);
       if (!isCurrent()) return;
       await upsertSyncedChats(instanceId, chats ?? [], ids, "history").catch(logChatErr);
       await nameGroups(chats ?? []);
+      // messages from before Botsab connected: keep each chat's newest
+      const botIds = { jid: socket.user?.id ?? "", lid: socket.user?.lid };
+      const history = (messages ?? []).flatMap((msg) => {
+        const chatJid = msg.key.remoteJid;
+        if (!chatJid || !isListableChat(chatJid)) return [];
+        const item = toContextMessage(msg, botIds);
+        return item ? [{ chatJid, item, participant: msg.key.participant ?? null }] : [];
+      });
+      await saveHistory(instanceId, history).catch((err) => logger.warn({ instanceId, err }, "Could not store message history"));
     });
     socket.ev.on("chats.upsert", async (chats) => {
       if (!isCurrent()) return;

@@ -1,11 +1,13 @@
 import { sessionManager } from "../sessions/manager.js";
 import { findChatRows, isListableChat, toPnJid } from "./chatStore.js";
 import { messageBuffer, MAX_MESSAGES_PER_CHAT, type ContextMessage } from "./messageBuffer.js";
+import { storedMessages, type StoredMessage } from "./messageStore.js";
+import { config } from "../config.js";
 
 /**
- * A chat's recent messages, oldest first. Botsab keeps no message history in
- * its database: these come from its in-memory buffer (the last 50 messages
- * per chat, received or sent, for 24 h; cleared when Botsab restarts).
+ * A chat's recent messages, oldest first: the stored history (newest
+ * MESSAGE_HISTORY_PER_CHAT per chat, MESSAGE_RETENTION_DAYS, including
+ * messages synced from the phone on linking) merged with the in-memory buffer.
  * Each message carries a key ready to quote in a reply or pass to
  * POST /messages/read.
  */
@@ -27,20 +29,25 @@ export async function chatMessages(instanceId: string, rawJid: string, limit: nu
     if (other) forms.add(other.endsWith("@lid") ? other.split(":")[0].replace(/@.*/, "") + "@lid" : toPnJid(other) ?? other);
   }
 
-  const n = Math.min(Math.max(limit, 1), MAX_MESSAGES_PER_CHAT);
-  const all: (ContextMessage & { key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } })[] = [];
+  const n = Math.min(Math.max(limit, 1), Math.max(MAX_MESSAGES_PER_CHAT, config.messageHistoryPerChat));
+  type Out = StoredMessage & { message?: ContextMessage["message"]; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } };
+  const keyOf = (form: string, m: StoredMessage, participant?: string | null) => ({
+    remoteJid: form, id: m.id, fromMe: m.fromMe,
+    ...(isGroup && !m.fromMe && (participant || m.senderId) ? { participant: participant || m.senderId } : {}),
+  });
+  // in-memory messages first: they can still be downloaded (media)
+  const all: Out[] = [];
   for (const form of forms) {
-    for (const m of messageBuffer.recent(instanceId, form, n)) {
-      all.push({
-        ...m,
-        key: { remoteJid: form, id: m.id, fromMe: m.fromMe, ...(isGroup && !m.fromMe && m.senderId ? { participant: m.senderId } : {}) },
-      });
-    }
+    for (const m of messageBuffer.recent(instanceId, form, n)) all.push({ ...m, key: keyOf(form, m) });
+  }
+  // then the stored history (survives restarts, includes synced history)
+  for (const s of await storedMessages(instanceId, [...forms], n)) {
+    all.push({ ...s.item, key: keyOf(s.chatJid, s.item, s.participant) });
   }
   const seen = new Set<string>();
   const messages = all
-    .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
     .filter((m) => !seen.has(m.id) && !!seen.add(m.id))
+    .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
     .slice(-n);
 
   const chat = rows[0];
@@ -49,6 +56,6 @@ export async function chatMessages(instanceId: string, rawJid: string, limit: nu
     unreadCount: chat ? Math.max(chat.unread_count, 0) : 0,
     messages,
     // where these come from, so callers know what may be missing
-    source: "memory: last 50 messages per chat, 24 h, since Botsab last started",
+    source: `stored: up to ${config.messageHistoryPerChat} messages per chat, ${config.messageRetentionDays} days; media downloadable only for messages received since Botsab last started`,
   };
 }
