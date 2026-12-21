@@ -143,9 +143,17 @@ export async function upsertSyncedChats(
   }
   for (const [k, list] of groups) {
     const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
+    // A sync that knows of a newer message than ours doesn't say which one:
+    // forget the older message's key and text rather than pair them with the newer time
+    const newer = "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
+      last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
+      last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
+      last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
+      last_message_text: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_text END`),
+      last_message_from_me: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_from_me END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };
@@ -362,13 +370,23 @@ export function startChatsCleanup(): void {
   setInterval(run, 60 * 60 * 1000).unref();
 }
 
-/** The chat stored for this ID, under either of its forms (null if not in the list). */
-export async function findChat(instanceId: string, jid: string, ids?: IdResolver): Promise<Record<string, any> | null> {
+/** The chat's rows for this ID, under either of its forms, newest message first (empty if not in the list). */
+export async function findChatRows(instanceId: string, jid: string, ids?: IdResolver): Promise<Record<string, any>[]> {
   const forms = await bothForms(instanceId, [jid], ids);
-  return (await db("chats").where({ instance_id: instanceId }).whereIn("jid", forms).orderBy("updated_at", "desc").first()) ?? null;
+  return db("chats").where({ instance_id: instanceId }).whereIn("jid", forms).orderByRaw("last_message_at DESC NULLS LAST");
 }
 
-/** The whole chat was read (POST /chats/:jid/read). */
-export async function clearUnread(instanceId: string, jid: string): Promise<void> {
-  await db("chats").where({ instance_id: instanceId, jid }).update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
+/**
+ * The whole chat was read (POST /chats/:jid/read). Each row loses exactly the
+ * count it had when the read started, so a message that arrived meanwhile
+ * stays unread; a chat marked unread (-1) becomes read.
+ */
+export async function clearUnread(instanceId: string, rows: { jid: string; unread_count: number }[]): Promise<void> {
+  for (const r of rows) {
+    await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
+      unread_count: db.raw("CASE WHEN unread_count <= 0 THEN 0 ELSE GREATEST(unread_count - ?, 0) END", [Math.max(r.unread_count, 0)]),
+      unread_changed_at: nowS(),
+      updated_at: new Date(),
+    });
+  }
 }

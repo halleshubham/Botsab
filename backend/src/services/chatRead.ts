@@ -1,7 +1,7 @@
 import { AppError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { sessionManager } from "../sessions/manager.js";
-import { clearUnread, findChat, isListableChat, toPnJid } from "./chatStore.js";
+import { clearUnread, findChatRows, isListableChat, toPnJid } from "./chatStore.js";
 import { messageBuffer } from "./messageBuffer.js";
 
 export type ChatReadResult = {
@@ -34,23 +34,25 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     lidForPn: (pn: string) => lidMap.getLIDForPN(pn, { useUSync: false }),
   };
 
-  const chat = await findChat(instanceId, jid, ids);
-  if (!chat) throw new AppError(404, "Chat not in the chat list (see GET /chats)");
+  const rows = await findChatRows(instanceId, jid, ids);
+  if (rows.length === 0) throw new AppError(404, "Chat not in the chat list (see GET /chats)");
+  const chat = rows[0]; // the one with the newest message (a person may still have a LID row and a number row)
 
   const isGroup = chat.jid.endsWith("@g.us");
   // the chat ID WhatsApp itself used (a person's chat may be addressed by LID)
   const waJid: string = chat.last_message_key_jid ?? chat.jid;
+  const want = rows.reduce((n, r) => n + Math.max(r.unread_count, 0), 0);
 
-  // Read receipts for the unread messages still in memory (the buffer is keyed
-  // by the chat ID WhatsApp used, which may be either form)
-  const want = Math.max(chat.unread_count, 0);
-  const buffered = new Map<string, { remoteJid: string; id: string; fromMe: false; participant?: string }>();
-  for (const form of new Set([waJid, chat.jid, jid])) {
+  // Read receipts for the newest unread messages still in memory. The buffer
+  // is keyed by the chat ID WhatsApp used, which may be either form.
+  const forms = new Set<string>([waJid, jid, ...rows.flatMap((r) => [r.jid, r.last_message_key_jid].filter(Boolean))]);
+  const candidates = new Map<string, { at: number; key: { remoteJid: string; id: string; fromMe: false; participant?: string } }>();
+  for (const form of forms) {
     for (const m of messageBuffer.latestIncoming(instanceId, form, want)) {
-      buffered.set(m.id, { remoteJid: form, id: m.id, fromMe: false, ...(isGroup ? { participant: m.senderId } : {}) });
+      candidates.set(m.id, { at: m.timestamp ?? 0, key: { remoteJid: form, id: m.id, fromMe: false, ...(isGroup ? { participant: m.senderId } : {}) } });
     }
   }
-  const receiptKeys = [...buffered.values()].slice(0, want);
+  const receiptKeys = [...candidates.values()].sort((a, b) => b.at - a.at).slice(0, want).map((c) => c.key);
   let receiptsSent = 0;
   let receiptError: string | undefined;
   if (receiptKeys.length) {
@@ -62,11 +64,13 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     }
   }
 
-  // Chat read on WhatsApp itself (needs the last message: its key, or at least its time)
+  // Chat read on WhatsApp itself: the last message's key, or else its time.
+  // A group message from someone else needs its sender in the key.
   let syncedToPhone = false;
   let syncError: string | undefined;
   if (chat.last_message_at) {
-    const lastMessages = chat.last_message_id
+    const keyUsable = chat.last_message_id && (!isGroup || chat.last_message_from_me || chat.last_message_participant);
+    const lastMessages = keyUsable
       ? [{
           key: {
             remoteJid: waJid, id: chat.last_message_id, fromMe: !!chat.last_message_from_me,
@@ -90,10 +94,10 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     throw new AppError(502, `WhatsApp did not accept the read: ${syncError ?? receiptError}`);
   }
 
-  await clearUnread(instanceId, chat.jid);
+  await clearUnread(instanceId, rows.map((r) => ({ jid: r.jid, unread_count: r.unread_count })));
   return {
     jid: chat.jid,
-    unreadBefore: Math.max(chat.unread_count, 0),
+    unreadBefore: want,
     syncedToPhone,
     receiptsSent,
     // unread messages older than Botsab's memory get no blue tick, but the chat still reads as read

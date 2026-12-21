@@ -240,7 +240,8 @@ router.get("/context", async (req: Request, res: Response) => {
 
 router.post("/read", async (req: Request, res: Response) => {
   const { keys } = z.object({
-    keys: z.array(z.object({ remoteJid: z.string(), id: z.string(), fromMe: z.boolean() })).min(1),
+    // participant: the sender, for group messages (as in lastMessage.key from GET /chats)
+    keys: z.array(z.object({ remoteJid: z.string(), id: z.string(), fromMe: z.boolean(), participant: z.string().optional() })).min(1),
   }).parse(req.body);
 
   const meta = sessionManager.getSession(req.params.instanceId);
