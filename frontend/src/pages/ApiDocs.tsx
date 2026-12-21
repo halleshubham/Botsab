@@ -353,8 +353,13 @@ function buildSections(ctx: CurlCtx): Section[] {
       title: "Media",
       endpoints: [
         {
+          method: "GET", path: "/instances/:instanceId/chats/:jid/messages",
+          description: "A chat\'s recent messages, oldest first (?limit=1..50, default 20), each with a key to quote in a reply or pass to POST /messages/read, plus the chat\'s unreadCount. Botsab keeps no message history in its database: these come from memory (the last 50 messages per chat, for 24 h, since Botsab last started), so older messages aren\'t available.",
+          curl: () => `curl "${b}/instances/${id}/chats/919876543210@s.whatsapp.net/messages?limit=20" \\\n  ${h}`,
+        },
+        {
           method: "GET", path: "/instances/:instanceId/chats",
-          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone resets a chat, and POST /messages/read lowers its count by the messages read (send only unread messages there: Botsab does not track which messages were already read). Each chat\'s lastMessage has its id and key: pass the key as quoted to reply to it, or to POST /messages/read.",
+          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone, or replying from it, resets a chat, and POST /messages/read lowers its count by the messages read (send only unread messages there: Botsab does not track which messages were already read). Each chat\'s lastMessage has its id and key: pass the key as quoted to reply to it, or to POST /messages/read.",
           curl: () => `curl "${b}/instances/${id}/chats?unread=true&type=direct" \\\n  ${h}`,
         },
         {
