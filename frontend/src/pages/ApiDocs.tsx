@@ -354,7 +354,7 @@ function buildSections(ctx: CurlCtx): Section[] {
       endpoints: [
         {
           method: "GET", path: "/instances/:instanceId/chats",
-          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone resets a chat, and POST /messages/read lowers its count by the messages read.",
+          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone resets a chat, and POST /messages/read lowers its count by the messages read (send only unread messages there: Botsab does not track which messages were already read).",
           curl: () => `curl "${b}/instances/${id}/chats?unread=true&type=direct" \\\n  ${h}`,
         },
         {

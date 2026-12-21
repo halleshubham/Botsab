@@ -251,8 +251,15 @@ router.post("/read", async (req: Request, res: Response) => {
   await meta.socket.readMessages(keys);
   // the chat list follows; the response depends only on WhatsApp's read
   // incoming messages read, per chat (reading our own messages changes no count)
+  // each message once, however often its key is repeated
   const readPerChat: Record<string, number> = {};
-  for (const k of keys) if (!k.fromMe) readPerChat[k.remoteJid] = (readPerChat[k.remoteJid] ?? 0) + 1;
+  const seen = new Set<string>();
+  for (const k of keys) {
+    const id = `${k.remoteJid}|${k.id}`;
+    if (k.fromMe || seen.has(id)) continue;
+    seen.add(id);
+    readPerChat[k.remoteJid] = (readPerChat[k.remoteJid] ?? 0) + 1;
+  }
   await markChatsRead(req.params.instanceId, readPerChat, {
     pnForLid: (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid),
     lidForPn: (pn) => meta.socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
