@@ -40,3 +40,19 @@ export async function saveContacts(instanceId: string, contacts: ContactLike[]):
       });
   }
 }
+
+/**
+ * contacts.update: matched by phone number, so it reaches LID contacts (via
+ * their phone number) and rows saved under a device-suffixed JID.
+ */
+export async function updateContacts(instanceId: string, updates: Partial<ContactLike>[]): Promise<void> {
+  for (const u of updates) {
+    if (!u.id) continue;
+    const pn = toPnJid(u.id.endsWith("@s.whatsapp.net") ? u.id : u.phoneNumber?.endsWith("@s.whatsapp.net") ? u.phoneNumber : null);
+    if (!pn) continue;
+    const patch: Record<string, unknown> = { updated_at: new Date() };
+    if (u.name !== undefined) patch.name = u.name;
+    if (u.notify !== undefined) patch.notify = u.notify;
+    await db("whatsapp_contacts").where({ instance_id: instanceId, phone_number: pn.split("@")[0] }).update(patch);
+  }
+}

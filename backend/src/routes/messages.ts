@@ -250,7 +250,10 @@ router.post("/read", async (req: Request, res: Response) => {
 
   await meta.socket.readMessages(keys);
   // the chat list follows; the response depends only on WhatsApp's read
-  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))], {
+  // incoming messages read, per chat (reading our own messages changes no count)
+  const readPerChat: Record<string, number> = {};
+  for (const k of keys) if (!k.fromMe) readPerChat[k.remoteJid] = (readPerChat[k.remoteJid] ?? 0) + 1;
+  await markChatsRead(req.params.instanceId, readPerChat, {
     pnForLid: (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid),
     lidForPn: (pn) => meta.socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
   }).catch((err) => logger.warn({ instanceId: req.params.instanceId, err }, "Could not update chat list after read"));

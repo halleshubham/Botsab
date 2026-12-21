@@ -19,7 +19,7 @@ import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
 import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats } from "../services/chatStore.js";
-import { saveContacts as saveContactsFor, type ContactLike } from "../services/contacts.js";
+import { saveContacts as saveContactsFor, updateContacts, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 
@@ -76,13 +76,6 @@ async function runPresenceCycle(meta: SessionMeta): Promise<void> {
 // Last received (non-fromMe) message key per instance per JID — used by bulk
 // sender to fire a real readMessages() call that syncs across devices.
 type WAMsgKey = { remoteJid: string; id: string; fromMe: boolean; participant?: string };
-
-// Logout: clear the chat list now, and again shortly after, in case writes
-// from the closing socket that were already in flight land after the first delete
-function clearChatsAfterLogout(instanceId: InstanceId) {
-  deleteChats(instanceId).catch(() => {});
-  setTimeout(() => deleteChats(instanceId).catch(() => {}), 10_000).unref();
-}
 
 class SessionManager {
   private sessions = new Map<InstanceId, SessionMeta>();
@@ -233,7 +226,7 @@ class SessionManager {
             logger.error({ instanceId, err }, "Reconnection failed");
           }), delay);
         } else {
-          clearChatsAfterLogout(instanceId);
+          this.clearChatsAfterLogout(instanceId);
           await fs.rm(sessionsDir, { recursive: true, force: true });
         }
       }
@@ -364,19 +357,22 @@ class SessionManager {
     });
 
     socket.ev.on("contacts.update", async (updates) => {
-      for (const upd of updates) {
-        if (!upd.id || !upd.id.endsWith("@s.whatsapp.net")) continue;
-        const patch: Record<string, unknown> = { updated_at: new Date() };
-        if (upd.name !== undefined) patch.name = upd.name;
-        if (upd.notify !== undefined) patch.notify = upd.notify;
-        db("whatsapp_contacts")
-          .where({ instance_id: instanceId, jid: upd.id })
-          .update(patch)
-          .catch(() => {});
-      }
+      await updateContacts(instanceId, updates as Partial<ContactLike>[])
+        .catch((err) => logger.warn({ instanceId, err }, "Could not update contacts"));
       this.emit(instanceId, "contact.update", { updates });
       await webhookDispatcher.send(instanceId, "contact.update", { updates: updates as unknown as Record<string, unknown>[] });
     });
+  }
+
+  // Logout: clear the chat list now, and again shortly after for writes from
+  // the closing socket already in flight - unless the instance is linked again
+  // by then (its new chat list must stay)
+  private clearChatsAfterLogout(instanceId: InstanceId) {
+    deleteChats(instanceId).catch(() => {});
+    setTimeout(() => {
+      if (this.sessions.has(instanceId) || this.opening.has(instanceId)) return;
+      deleteChats(instanceId).catch(() => {});
+    }, 10_000).unref();
   }
 
   getSession(instanceId: InstanceId): SessionMeta | undefined {
@@ -401,7 +397,7 @@ class SessionManager {
     messageBuffer.clear(instanceId);
     await this.syncStatus(instanceId, "disconnected");
     if (purge) {
-      clearChatsAfterLogout(instanceId);
+      this.clearChatsAfterLogout(instanceId);
       await fs.rm(meta.sessionsDir, { recursive: true, force: true });
     }
   }

@@ -57,6 +57,7 @@ export function combineUnread(a: number | undefined, b: number): number {
  */
 export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver): Promise<string> {
   if (jid.endsWith("@s.whatsapp.net")) {
+    jid = toPnJid(jid) ?? jid; // "9198…:3@s.whatsapp.net" (a device) is the same chat
     // a row kept under this person's LID before the mapping was known
     const lid = ids?.lidForPn ? await ids.lidForPn(jid).catch(() => null) : null;
     if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lid.split(":")[0].replace(/@.*/, "") + "@lid", jid);
@@ -79,7 +80,8 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
       .onConflict(["instance_id", "jid"])
       .merge({
         // the two rows counted different messages
-        unread_count: trx.raw("CASE WHEN chats.unread_count = -1 AND excluded.unread_count <= 0 THEN -1 ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
+        // same rule as combineUnread: add real counts, keep "marked unread" (-1) if neither has one
+        unread_count: trx.raw("CASE WHEN GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) = 0 THEN LEAST(chats.unread_count, excluded.unread_count) ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
         unread_changed_at: trx.raw("GREATEST(chats.unread_changed_at, excluded.unread_changed_at)"),
         name: trx.raw("COALESCE(chats.name, excluded.name)"),
         last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
@@ -244,10 +246,20 @@ async function bothForms(instanceId: string, jids: string[], ids?: IdResolver): 
   return [...all];
 }
 
-export async function markChatsRead(instanceId: string, jids: string[], ids?: IdResolver): Promise<void> {
-  if (jids.length === 0) return;
-  await db("chats").where({ instance_id: instanceId }).whereIn("jid", await bothForms(instanceId, jids, ids))
-    .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
+/**
+ * Messages read through Botsab: each chat's count goes down by the number of
+ * its messages read (a chat marked unread without a count becomes read).
+ */
+export async function markChatsRead(instanceId: string, readPerChat: Record<string, number>, ids?: IdResolver): Promise<void> {
+  for (const [jid, n] of Object.entries(readPerChat)) {
+    if (!isListableChat(jid) || n <= 0) continue;
+    await db("chats").where({ instance_id: instanceId }).whereIn("jid", await bothForms(instanceId, [jid], ids))
+      .update({
+        unread_count: db.raw("CASE WHEN unread_count = -1 THEN 0 ELSE GREATEST(unread_count - ?, 0) END", [n]),
+        unread_changed_at: nowS(),
+        updated_at: new Date(),
+      });
+  }
 }
 
 export async function deleteChats(instanceId: string, jids?: string[], ids?: IdResolver): Promise<void> {
