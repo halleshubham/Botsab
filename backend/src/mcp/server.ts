@@ -160,8 +160,14 @@ export function createBotsabMcpServer(userId: string): McpServer {
           jid,
           content as Parameters<typeof meta.socket.sendMessage>[1]
         );
-        const read = markRead ? await markReadAfterReply(instanceId, jid) : null;
-        return ok({ messageId: result?.key?.id, status: "sent", ...(read ?? {}) });
+        const ts = result?.messageTimestamp;
+        const read = markRead && result?.key?.id
+          ? await markReadAfterReply(instanceId, jid, {
+              remoteJid: result.key.remoteJid ?? jid, id: result.key.id,
+              timestamp: !ts ? null : typeof ts === "number" ? ts : Number(ts.toString()),
+            })
+          : undefined;
+        return ok({ messageId: result?.key?.id, status: "sent", ...(read ? { markRead: read } : {}) });
       } catch (e) { return err((e as Error).message); }
     }
   );

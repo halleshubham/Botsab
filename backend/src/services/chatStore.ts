@@ -144,9 +144,18 @@ export async function upsertSyncedChats(
   }
   for (const [k, list] of groups) {
     const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
+    // A history sync that knows of a newer message than ours doesn't say which
+    // one: forget the older message's key rather than pair it with the newer
+    // time. (chats.upsert also moves the time for reactions and the like, which
+    // leave the last real message - and its key - as they are.)
+    const newer = source === "history" ? "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)" : "FALSE";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
+      last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
+      last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
+      last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
+      last_message_key_at: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_at END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };

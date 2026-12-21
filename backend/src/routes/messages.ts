@@ -32,6 +32,8 @@ const mentionFields = { mentionAll: z.boolean().optional(), tagAll: z.boolean().
 // participant = its sender in groups; message = its content for the quote preview
 const quotedSchema = z.object({
   id: z.string().min(1),
+  // the chat ID the message came in on (lastMessage.key.remoteJid), used for its read receipt
+  remoteJid: z.string().optional(),
   participant: z.string().optional(),
   fromMe: z.boolean().optional(),
   message: z.record(z.any()).optional(),
@@ -111,16 +113,18 @@ async function sendSingleMessage(instanceId: string, body: z.infer<typeof sendSc
   );
   const ts = result?.messageTimestamp;
   const timestamp = !ts ? null : typeof ts === "number" ? ts : Number(ts.toString());
-  return { messageId: result?.key?.id, status: "sent", timestamp };
+  return { messageId: result?.key?.id, status: "sent", timestamp, remoteJid: result?.key?.remoteJid ?? body.to };
 }
 
 router.post("/send", async (req: Request, res: Response) => {
   const body = sendSchema.parse(req.body);
   try {
-    const result = await sendSingleMessage(req.params.instanceId, body);
-    // the reply is sent; marking the chat read can't fail it
-    const read = body.markRead ? await markReadAfterReply(req.params.instanceId, body.to, body.quoted) : null;
-    res.json(read ? { ...result, ...read } : result);
+    const { remoteJid, ...result } = await sendSingleMessage(req.params.instanceId, body);
+    // the reply is sent; marking the chat read can't fail it (its outcome is in markRead)
+    const markRead = body.markRead && result.messageId
+      ? await markReadAfterReply(req.params.instanceId, body.to, { remoteJid, id: result.messageId, timestamp: result.timestamp }, body.quoted)
+      : undefined;
+    res.json(markRead ? { ...result, markRead } : result);
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : "Send failed" });
   }
@@ -135,7 +139,7 @@ router.post("/sendBulk", async (req: Request, res: Response) => {
   const results = [];
   for (const msg of messages) {
     try {
-      const result = await sendSingleMessage(req.params.instanceId, msg);
+      const { remoteJid: _jid, ...result } = await sendSingleMessage(req.params.instanceId, msg);
       results.push({ ...result, to: msg.to });
     } catch (err: unknown) {
       results.push({ error: err instanceof Error ? err.message : "Send failed", to: msg.to });
