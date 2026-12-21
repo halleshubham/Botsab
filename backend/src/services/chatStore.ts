@@ -93,6 +93,7 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
         last_message_id: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_id ELSE chats.last_message_id END"),
         last_message_key_jid: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_key_jid ELSE chats.last_message_key_jid END"),
         last_message_participant: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_participant ELSE chats.last_message_participant END"),
+        last_message_key_at: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_key_at ELSE chats.last_message_key_at END"),
         last_message_at: trx.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
         updated_at: trx.raw("excluded.updated_at"),
       });
@@ -159,6 +160,7 @@ export async function upsertSyncedChats(
       last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
       last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
       last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
+      last_message_key_at: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_at END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };
@@ -255,6 +257,7 @@ export async function recordMessage(
       last_message_id: m.timestamp ? m.id ?? null : null,
       last_message_key_jid: m.timestamp ? m.chat : null,
       last_message_participant: m.timestamp && m.isGroup && !m.fromMe ? m.participant ?? null : null,
+      last_message_key_at: m.timestamp && m.id ? m.timestamp : null,
       updated_at: new Date(),
     })
     .onConflict(["instance_id", "jid"])
@@ -265,6 +268,7 @@ export async function recordMessage(
       last_message_id: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_id ELSE chats.last_message_id END"),
       last_message_key_jid: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_jid ELSE chats.last_message_key_jid END"),
       last_message_participant: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_participant ELSE chats.last_message_participant END"),
+      last_message_key_at: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_at ELSE chats.last_message_key_at END"),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       name: db.raw("COALESCE(chats.name, excluded.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),

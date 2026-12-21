@@ -70,18 +70,6 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
       candidates.set(m.id, { at: m.timestamp ?? 0, key: { remoteJid: form, id: m.id, fromMe: false, ...(isGroup ? { participant: m.senderId } : {}) } });
     }
   }
-  const receiptKeys = [...candidates.values()].sort((a, b) => b.at - a.at).slice(0, want).map((c) => c.key);
-  let receiptsSent = 0;
-  let receiptError: string | undefined;
-  if (receiptKeys.length) {
-    try {
-      await withTimeout(meta.socket.readMessages(receiptKeys), WA_TIMEOUT_MS, "readMessages");
-      receiptsSent = receiptKeys.length;
-    } catch (err) {
-      receiptError = err instanceof Error ? err.message : String(err);
-    }
-  }
-
   // Chat read on WhatsApp itself, for each of the person's rows (normally one):
   // the last message's key, or else its time. A group message from someone
   // else needs its sender in the key.
@@ -96,14 +84,14 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
       continue;
     }
     const rowJid: string = r.last_message_key_jid ?? r.jid;
-    const keyUsable = r.last_message_id && (!isGroup || r.last_message_from_me || r.last_message_participant);
+    const keyUsable = r.last_message_id && r.last_message_key_at && (!isGroup || r.last_message_from_me || r.last_message_participant);
     const lastMessages = keyUsable
       ? [{
           key: {
             remoteJid: rowJid, id: r.last_message_id, fromMe: !!r.last_message_from_me,
             ...(r.last_message_participant ? { participant: r.last_message_participant } : {}),
           },
-          messageTimestamp: Number(r.last_message_at),
+          messageTimestamp: Number(r.last_message_key_at), // the key's own message time
         }]
       : { lastMessageTimestamp: Number(r.last_message_at), messages: [] };
     try {
@@ -122,14 +110,34 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   }
   if (!chat.last_message_at && !syncError) syncError = "no message known for this chat yet";
 
+  const receiptKeys = [...candidates.values()].sort((a, b) => b.at - a.at).slice(0, want).map((c) => c.key);
+  let receiptsSent = 0;
+  let receiptError: string | undefined;
+  // only once WhatsApp marked the chat read: no blue ticks for a read that
+  // failed, and none sent twice when the client retries
+  if (receiptKeys.length && syncedToPhone) {
+    try {
+      await withTimeout(meta.socket.readMessages(receiptKeys), WA_TIMEOUT_MS, "readMessages");
+      receiptsSent = receiptKeys.length;
+    } catch (err) {
+      receiptError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+
   // The chat counts as read only once WhatsApp marked it read (receipts alone
   // don't make the phone show it read). With no known message there is nothing
   // to tell WhatsApp, and the chat is only cleared here.
-  // rows WhatsApp did mark read are cleared either way
-  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
+  // The main chat wasn't marked read: change nothing in Botsab (a 502 means
+  // nothing was cleared; a retry starts from the same state)
   if (chat.last_message_at && !syncedToPhone) {
-    throw new AppError(502, `WhatsApp did not mark the chat read: ${syncError}` + (receiptsSent ? ` (${receiptsSent} read receipts were sent)` : ""));
+    throw new AppError(502, `WhatsApp did not mark the chat read: ${syncError}`);
   }
+  // After a successful chatModify, Baileys also echoes our read as a chats.update
+  // (unreadCount 0, emitOwnEvents), which zeroes the row through the normal
+  // event path; clearUnread below treats that echo as a reset and keeps any
+  // message that arrived since.
+  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
 
   return {
     jid: chat.jid,
