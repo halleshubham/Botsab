@@ -12,6 +12,7 @@ import {
   updateWebhook,
 } from "../webhooks/store.js";
 import { listChats } from "../services/chatStore.js";
+import { markChatRead } from "../services/chatRead.js";
 import {
   enqueueCampaign,
   cancelCampaign,
@@ -618,6 +619,21 @@ export function createBotsabMcpServer(userId: string): McpServer {
       try {
         await ownsInstance(userId, instanceId);
         return ok(await listChats(instanceId, { unread: !!unread, type: type ?? "all", limit: limit ?? 100, includeArchived: true }));
+      } catch (e) { return err((e as Error).message); }
+    }
+  );
+
+  server.tool(
+    "mark_chat_read",
+    "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (shows read on the phone), sends read receipts for its unread messages Botsab still has in memory, and sets its unread count to 0. Use the jid from list_chats.",
+    {
+      instanceId: z.string().describe("Instance ID"),
+      jid: z.string().describe("Chat ID from list_chats (…@s.whatsapp.net, …@lid or …@g.us)"),
+    },
+    async ({ instanceId, jid }) => {
+      try {
+        await ownsInstance(userId, instanceId);
+        return ok(await markChatRead(instanceId, jid));
       } catch (e) { return err((e as Error).message); }
     }
   );

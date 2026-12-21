@@ -253,6 +253,8 @@ class SessionManager {
             timestamp: item.timestamp,
             senderName: item.senderName,
             senderPhone: item.senderPhone,
+            id: item.id,
+            participant: msg.key.participant ?? null,
           }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }

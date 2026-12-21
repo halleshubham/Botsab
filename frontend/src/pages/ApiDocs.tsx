@@ -358,6 +358,11 @@ function buildSections(ctx: CurlCtx): Section[] {
           curl: () => `curl "${b}/instances/${id}/chats?unread=true&type=direct" \\\n  ${h}`,
         },
         {
+          method: "POST", path: "/instances/:instanceId/chats/:jid/read",
+          description: "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (it shows read on the phone too), sends read receipts for its unread messages Botsab still has in memory (24 h), and sets its unread count to 0. Use the jid from GET /chats. Returns syncedToPhone, receiptsSent and receiptsMissing; 502 if WhatsApp accepted neither. GET /chats also returns lastMessage.id and lastMessage.key, which POST /messages/read takes as is.",
+          curl: () => `curl -X POST "${b}/instances/${id}/chats/919876543210@s.whatsapp.net/read" \\\n  ${h}`,
+        },
+        {
           method: "POST", path: "/media/upload",
           description: "Upload an image or video file (max 100 MB). Returns a fileId you can pass as \"fileId\" in send and campaign endpoints instead of a public URL.",
           curl: () =>
