@@ -3,6 +3,9 @@ import { logger } from "../utils/logger.js";
 import { sessionManager } from "../sessions/manager.js";
 import { clearUnread, findChatRows, isListableChat, toPnJid } from "./chatStore.js";
 import { messageBuffer } from "./messageBuffer.js";
+import { withTimeout } from "../utils/timeout.js";
+
+const WA_TIMEOUT_MS = 10_000;
 
 export type ChatReadResult = {
   jid: string;
@@ -21,7 +24,9 @@ export type ChatReadResult = {
  * - sends read receipts (blue ticks) for its unread messages Botsab still has
  *   in memory (recent messages, 24 h)
  * - sets its unread count to 0
- * If neither WhatsApp step works, it throws and the count stays as it was.
+ * If WhatsApp doesn't mark the chat read (refused, or no answer in 10 s), it
+ * throws 502 and the count stays as it was. With no known message there is
+ * nothing to tell WhatsApp, and the chat is only cleared in Botsab.
  */
 export async function markChatRead(instanceId: string, raw: string): Promise<ChatReadResult> {
   const jid = raw.endsWith("@s.whatsapp.net") ? toPnJid(raw) ?? raw : raw;
@@ -48,9 +53,12 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   // is keyed by the chat ID WhatsApp used, which may be either form.
   const forms = new Set<string>([waJid, jid, ...rows.flatMap((r) => [r.jid, r.last_message_key_jid].filter(Boolean))]);
   const candidates = new Map<string, { at: number; key: { remoteJid: string; id: string; fromMe: false; participant?: string } }>();
+  // only messages after the chat was last read (the buffer also holds read ones)
+  const readUpTo = Math.max(0, ...rows.map((r) => Number(r.last_read_at ?? 0)));
   for (const form of forms) {
     for (const m of messageBuffer.latestIncoming(instanceId, form, want)) {
       if (isGroup && !m.senderId) continue; // a group receipt needs the sender
+      if ((m.timestamp ?? 0) <= readUpTo) continue;
       candidates.set(m.id, { at: m.timestamp ?? 0, key: { remoteJid: form, id: m.id, fromMe: false, ...(isGroup ? { participant: m.senderId } : {}) } });
     }
   }
@@ -59,7 +67,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   let receiptError: string | undefined;
   if (receiptKeys.length) {
     try {
-      await meta.socket.readMessages(receiptKeys);
+      await withTimeout(meta.socket.readMessages(receiptKeys), WA_TIMEOUT_MS, "readMessages");
       receiptsSent = receiptKeys.length;
     } catch (err) {
       receiptError = err instanceof Error ? err.message : String(err);
@@ -90,7 +98,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
         }]
       : { lastMessageTimestamp: Number(r.last_message_at), messages: [] };
     try {
-      await meta.socket.chatModify({ markRead: true, lastMessages }, rowJid);
+      await withTimeout(meta.socket.chatModify({ markRead: true, lastMessages }, rowJid), WA_TIMEOUT_MS, "chatModify");
       cleared.push(r);
       if (r === chat) {
         syncedToPhone = true;
@@ -102,17 +110,15 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     }
   }
   if (!chat.last_message_at && !syncError) syncError = "no message known for this chat yet";
-  // receipts alone (sync refused) still count as read for the rows they cover
-  if (!syncedToPhone && receiptsSent > 0 && !cleared.includes(chat)) cleared.push(chat);
 
-  // WhatsApp refused everything we sent: leave the count. (With nothing to
-  // send - no known message, none in memory - the chat is only cleared here.)
-  const attempted = !!chat.last_message_at || receiptKeys.length > 0;
-  if (attempted && !syncedToPhone && receiptsSent === 0) {
-    throw new AppError(502, `WhatsApp did not accept the read: ${syncError ?? receiptError}`);
+  // The chat counts as read only once WhatsApp marked it read (receipts alone
+  // don't make the phone show it read). With no known message there is nothing
+  // to tell WhatsApp, and the chat is only cleared here.
+  if (chat.last_message_at && !syncedToPhone) {
+    throw new AppError(502, `WhatsApp did not mark the chat read: ${syncError}` + (receiptsSent ? ` (${receiptsSent} read receipts were sent)` : ""));
   }
 
-  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_changed_at: r.unread_changed_at })));
+  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
   return {
     jid: chat.jid,
     unreadBefore: want,

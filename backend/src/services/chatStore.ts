@@ -83,6 +83,9 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
         // same rule as combineUnread: add real counts, keep "marked unread" (-1) if neither has one
         unread_count: trx.raw("CASE WHEN GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) = 0 THEN LEAST(chats.unread_count, excluded.unread_count) ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
         unread_changed_at: trx.raw("GREATEST(chats.unread_changed_at, excluded.unread_changed_at)"),
+        unread_version: trx.raw("GREATEST(chats.unread_version, excluded.unread_version) + 1"),
+        unread_reset_version: trx.raw("GREATEST(chats.unread_reset_version, excluded.unread_reset_version)"),
+        last_read_at: trx.raw("GREATEST(chats.last_read_at, excluded.last_read_at)"),
         name: trx.raw("COALESCE(chats.name, excluded.name)"),
         last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
         last_message_from_me: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
@@ -157,6 +160,11 @@ export async function upsertSyncedChats(
       updated_at: db.raw("excluded.updated_at"),
     };
     if (hasUnread) {
+      const replaces = "chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)";
+      merge.unread_version = db.raw("chats.unread_version + 1");
+      if (source === "history") {
+        merge.unread_reset_version = db.raw(`CASE WHEN ${replaces} THEN chats.unread_version + 1 ELSE chats.unread_reset_version END`);
+      }
       merge.unread_count = source === "history"
         // a total from WhatsApp, unless we changed it live since (and it knows of no newer message)
         ? db.raw("CASE WHEN chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.unread_count ELSE chats.unread_count END")
@@ -198,6 +206,10 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
         : change === 0 ? 0
         : db.raw("CASE WHEN chats.unread_count > 0 THEN chats.unread_count ELSE -1 END");
       merge.unread_changed_at = nowS();
+      merge.unread_version = db.raw("chats.unread_version + 1");
+      // read (0) or marked unread (-1) resets the count; n > 0 adds to it
+      if (change <= 0) merge.unread_reset_version = db.raw("chats.unread_version + 1");
+      if (change === 0) merge.last_read_at = nowS();
     }
     if (typeof u.archived === "boolean") merge.archived = u.archived;
     if (u.name) merge.name = u.name;
@@ -205,6 +217,8 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
       .insert({
         instance_id: instanceId, jid, phone: phoneOf(jid), name: u.name ?? null, is_group: jid.endsWith("@g.us"),
         unread_count: applyUnreadChange(0, change), unread_changed_at: counted ? nowS() : null,
+        unread_version: counted ? 1 : 0, unread_reset_version: counted && change <= 0 ? 1 : 0,
+        last_read_at: change === 0 ? nowS() : null,
         archived: !!u.archived, updated_at: new Date(),
       })
       .onConflict(["instance_id", "jid"])
@@ -277,6 +291,9 @@ export async function markChatsRead(instanceId: string, readPerChat: Record<stri
       .update({
         unread_count: db.raw("CASE WHEN unread_count = -1 THEN 0 ELSE GREATEST(unread_count - ?, 0) END", [n]),
         unread_changed_at: nowS(),
+        unread_version: db.raw("unread_version + 1"),
+        unread_reset_version: db.raw("unread_version + 1"),
+        last_read_at: nowS(),
         updated_at: new Date(),
       });
   }
@@ -379,25 +396,29 @@ export async function findChatRows(instanceId: string, jid: string, ids?: IdReso
 }
 
 /**
- * The whole chat was read (POST /chats/:jid/read). Per row, against its state
- * when the read started: unchanged -> 0; only new messages since -> just those
- * stay unread; reset meanwhile (e.g. WhatsApp echoing our read) -> left as is.
+ * The whole chat was read (POST /chats/:jid/read). Per row, against its
+ * counters when the read started: no change since -> 0; only new messages
+ * since -> just those stay unread; a reset since (e.g. WhatsApp echoing our
+ * read, then a new message) -> the count is already current, left as is.
  */
 export async function clearUnread(
   instanceId: string,
-  rows: { jid: string; unread_count: number; unread_changed_at: number | string | null }[]
+  rows: { jid: string; unread_count: number; unread_version: number | string }[]
 ): Promise<void> {
   for (const r of rows) {
     const before = Math.max(r.unread_count, 0);
-    const at = r.unread_changed_at == null ? null : Number(r.unread_changed_at);
+    const v = Number(r.unread_version);
     await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
       unread_count: db.raw(
-        `CASE WHEN unread_changed_at IS NOT DISTINCT FROM ?::bigint THEN 0
-              WHEN unread_count >= ? THEN unread_count - ?
-              ELSE unread_count END`,
-        [at, before, before]
+        `CASE WHEN unread_version = ? THEN 0
+              WHEN unread_reset_version > ? THEN unread_count
+              ELSE GREATEST(unread_count - ?, 0) END`,
+        [v, v, before]
       ),
       unread_changed_at: nowS(),
+      unread_version: db.raw("unread_version + 1"),
+      unread_reset_version: db.raw("unread_version + 1"),
+      last_read_at: nowS(),
       updated_at: new Date(),
     });
   }
