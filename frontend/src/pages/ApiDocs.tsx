@@ -353,6 +353,11 @@ function buildSections(ctx: CurlCtx): Section[] {
       title: "Media",
       endpoints: [
         {
+          method: "GET", path: "/instances/:instanceId/chats",
+          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone or via POST /messages/read resets a chat.",
+          curl: () => `curl "${b}/instances/${id}/chats?unread=true&type=direct" \\\n  ${h}`,
+        },
+        {
           method: "POST", path: "/media/upload",
           description: "Upload an image or video file (max 100 MB). Returns a fileId you can pass as \"fileId\" in send and campaign endpoints instead of a public URL.",
           curl: () =>

@@ -11,6 +11,7 @@ import { downloadMediaMessage, type proto } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { assertDownloadableMedia, describeMedia, quotedOption } from "../services/incoming.js";
 import { messageBuffer, MAX_MESSAGES_PER_CHAT } from "../services/messageBuffer.js";
+import { markChatsRead } from "../services/chatStore.js";
 
 const router = Router({ mergeParams: true });
 
@@ -247,6 +248,7 @@ router.post("/read", async (req: Request, res: Response) => {
   }
 
   await meta.socket.readMessages(keys);
+  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))]);
   res.json({ success: true });
 });
 

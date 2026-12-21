@@ -189,6 +189,7 @@ For non-Claude clients (Cursor, scripts):
 | `SESSIONS_DIR` | | `./sessions` | Where Baileys auth state is stored |
 | `UPLOADS_DIR` | | `./uploads` | Where uploaded media is stored |
 | `UPLOADS_RETENTION_DAYS` | | `7` | Uploaded media older than this is deleted hourly; files used by unfinished campaigns are kept. `0` disables cleanup |
+| `CHAT_RETENTION_DAYS` | | `90` | Chat list (`GET /instances/:id/chats`): chats with nothing unread and no activity for this many days are removed hourly; they come back with their next message. `0` keeps all |
 | `WA_VERSION` | | (live) | WhatsApp Web version announced on connect, e.g. `2.3000.1056643362`. Empty = the version WhatsApp Web currently serves (falls back to the one Baileys publishes). WhatsApp refuses outdated versions with `405 Connection Failure` before showing a QR |
 | `RATE_LIMIT_MAX_REQUESTS` | | `100` | Max requests per window per key |
 | `RATE_LIMIT_WINDOW_MS` | | `60000` | Rate limit window in ms |
