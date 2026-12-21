@@ -38,7 +38,8 @@ const quotedSchema = z.object({
   fromMe: z.boolean().optional(),
   message: z.record(z.any()).optional(),
 });
-// markRead (POST /send): after sending, mark the chat read (see services/chatRead.ts)
+// markRead (POST /send): after sending, mark the chat read (see services/chatRead.ts).
+// On by default; send markRead: false to leave the chat as it is.
 const replyFields = { quoted: quotedSchema.optional(), markRead: z.boolean().optional() };
 
 const sendSchema = z.discriminatedUnion("type", [
@@ -121,7 +122,7 @@ router.post("/send", async (req: Request, res: Response) => {
   try {
     const { remoteJid, ...result } = await sendSingleMessage(req.params.instanceId, body);
     // the reply is sent; marking the chat read can't fail it (its outcome is in markRead)
-    const markRead = body.markRead && result.messageId
+    const markRead = (body.markRead ?? true) && result.messageId
       ? await markReadAfterReply(req.params.instanceId, body.to, { remoteJid, id: result.messageId, timestamp: result.timestamp }, body.quoted)
       : undefined;
     res.json(markRead ? { ...result, markRead } : result);

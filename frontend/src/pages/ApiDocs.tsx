@@ -130,7 +130,7 @@ function buildSections(ctx: CurlCtx): Section[] {
       endpoints: [
         {
           method: "POST", path: "/instances/:instanceId/messages/send — text",
-          description: "Send a text message. JID format: {phone}@s.whatsapp.net or {lid}@lid for DMs (use the remoteJid from the webhook as-is), {id}@g.us for groups. Reply to a message with quoted (e.g. lastMessage.key from GET /chats); add \"markRead\": true to also mark the chat read once sent (it shows read on the phone, its unread count becomes 0, and the message replied to gets a read receipt). The response then includes markRead: { ok, error? }; the message is sent either way. quoted may include remoteJid (as lastMessage.key does) so the read receipt uses the chat ID the message came in on.",
+          description: "Send a text message. JID format: {phone}@s.whatsapp.net or {lid}@lid for DMs (use the remoteJid from the webhook as-is), {id}@g.us for groups. Reply to a message with quoted (e.g. lastMessage.key from GET /chats); by default the chat is also marked read once sent (\"markRead\": false to leave it as it is) (it shows read on the phone, its unread count becomes 0, and the message replied to gets a read receipt). The response then includes markRead: { ok, error? }; the message is sent either way. quoted may include remoteJid (as lastMessage.key does) so the read receipt uses the chat ID the message came in on.",
           curl: () =>
             `curl -X POST ${b}/instances/${id}/messages/send \\\n  ${h} \\\n  ${j} \\\n  -d '{\n    "to": "919876543210@s.whatsapp.net",\n    "type": "text",\n    "text": "Hello from Botsab!"\n  }'`,
         },
