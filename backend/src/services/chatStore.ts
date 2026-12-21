@@ -86,6 +86,10 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
         name: trx.raw("COALESCE(chats.name, excluded.name)"),
         last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
         last_message_from_me: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
+        last_message_id: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_id ELSE chats.last_message_id END"),
+        last_message_key_jid: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_key_jid ELSE chats.last_message_key_jid END"),
+        last_message_participant: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_participant ELSE chats.last_message_participant END"),
+        last_message_key_at: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_key_at ELSE chats.last_message_key_at END"),
         last_message_at: trx.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
         updated_at: trx.raw("excluded.updated_at"),
       });
@@ -140,9 +144,18 @@ export async function upsertSyncedChats(
   }
   for (const [k, list] of groups) {
     const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
+    // A history sync that knows of a newer message than ours doesn't say which
+    // one: forget the older message's key rather than pair it with the newer
+    // time. (chats.upsert also moves the time for reactions and the like, which
+    // leave the last real message - and its key - as they are.)
+    const newer = source === "history" ? "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)" : "FALSE";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
+      last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
+      last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
+      last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
+      last_message_key_at: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_at END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };
@@ -208,6 +221,8 @@ export async function recordMessage(
   m: {
     chat: string; chatAlt?: string | null; isGroup: boolean; text: string | null; fromMe: boolean; timestamp: number | null;
     senderName?: string | null; senderPhone?: string | null;
+    /** the message's WhatsApp key: id, and the sender in groups */
+    id?: string | null; participant?: string | null;
   },
   ids?: IdResolver
 ): Promise<void> {
@@ -221,13 +236,23 @@ export async function recordMessage(
   await db("chats")
     .insert({
       instance_id: instanceId, jid: chat, phone: m.isGroup ? null : phoneOf(chat), name, is_group: m.isGroup, unread_count: 0,
-      last_message_at: at, last_message_text: m.text, last_message_from_me: m.fromMe, updated_at: new Date(),
+      last_message_at: at, last_message_text: m.text, last_message_from_me: m.fromMe,
+      // the key only with the message's own time (marking read sends both together)
+      last_message_id: m.timestamp ? m.id ?? null : null,
+      last_message_key_jid: m.timestamp && m.id ? m.chat : null,
+      last_message_participant: m.timestamp && m.isGroup && !m.fromMe ? m.participant ?? null : null,
+      last_message_key_at: m.timestamp && m.id ? m.timestamp : null,
+      updated_at: new Date(),
     })
     .onConflict(["instance_id", "jid"])
     .merge({
       // only move forward: an older message (e.g. from offline delivery) doesn't replace a newer one
       last_message_text: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_text ELSE chats.last_message_text END"),
       last_message_from_me: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
+      last_message_id: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_id ELSE chats.last_message_id END"),
+      last_message_key_jid: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_jid ELSE chats.last_message_key_jid END"),
+      last_message_participant: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_participant ELSE chats.last_message_participant END"),
+      last_message_key_at: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_at ELSE chats.last_message_key_at END"),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       name: db.raw("COALESCE(chats.name, excluded.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
@@ -309,7 +334,16 @@ export async function listChats(instanceId: string, opts: { unread: boolean; typ
       markedUnread: r.unread_count === -1,
       archived: r.archived,
       lastMessage: r.last_message_at
-        ? { text: r.last_message_text, fromMe: r.last_message_from_me, timestamp: Number(r.last_message_at) }
+        ? {
+            id: r.last_message_id ?? null,
+            text: r.last_message_text,
+            fromMe: r.last_message_from_me,
+            timestamp: Number(r.last_message_at),
+            // ready to reply to (quoted) or for POST /messages/read; null until a message is seen after linking
+            key: r.last_message_id && (!r.is_group || r.last_message_from_me || r.last_message_participant)
+              ? { remoteJid: r.last_message_key_jid ?? r.jid, id: r.last_message_id, fromMe: !!r.last_message_from_me, ...(r.last_message_participant ? { participant: r.last_message_participant } : {}) }
+              : null,
+          }
         : null,
     })),
   };
@@ -341,4 +375,17 @@ export function startChatsCleanup(): void {
       .catch((err) => logger.error({ err: err instanceof Error ? err.message : err }, "Chat list cleanup failed"));
   void run();
   setInterval(run, 60 * 60 * 1000).unref();
+}
+
+/** The chat's rows for this ID, under either of its forms, newest message first. */
+export async function findChatRows(instanceId: string, jid: string, ids?: IdResolver): Promise<Record<string, any>[]> {
+  const forms = await bothForms(instanceId, [jid], ids);
+  return db("chats").where({ instance_id: instanceId }).whereIn("jid", forms).orderByRaw("last_message_at DESC NULLS LAST");
+}
+
+/** The whole chat was read: its unread count goes to 0. */
+export async function clearUnread(instanceId: string, jids: string[]): Promise<void> {
+  if (jids.length === 0) return;
+  await db("chats").where({ instance_id: instanceId }).whereIn("jid", jids)
+    .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
 }

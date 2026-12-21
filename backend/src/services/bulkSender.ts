@@ -1,5 +1,6 @@
 
 import fs from "fs";
+import { withTimeout } from "../utils/timeout.js";
 import path from "path";
 import sharp from "sharp";
 import { db } from "../db/index.js";
@@ -101,15 +102,7 @@ function randomCancellableDelay(min: number, max: number, campaignId: string): P
 }
 
 // Reject if a socket call hangs — one stuck call must not freeze the whole campaign.
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
+
 
 function shuffle<T>(arr: T[]): T[] {
   for (let i = arr.length - 1; i > 0; i--) {
