@@ -22,3 +22,21 @@ test("only direct chats and groups are listed", () => {
   assert.equal(isListableChat(""), false);
   assert.equal(isListableChat(null), false);
 });
+
+test("toPnJid normalises a phone number or phone-number JID (any device suffix)", async () => {
+  const { toPnJid } = await import("../src/services/chatStore.js");
+  assert.equal(toPnJid("919822222222"), "919822222222@s.whatsapp.net");
+  assert.equal(toPnJid("919822222222:3@s.whatsapp.net"), "919822222222@s.whatsapp.net");
+  assert.equal(toPnJid("+91 98222 22222"), "919822222222@s.whatsapp.net");
+  assert.equal(toPnJid(""), null);
+  assert.equal(toPnJid(null), null);
+});
+
+test("combineUnread adds the counts of one person's two chats", async () => {
+  const { combineUnread } = await import("../src/services/chatStore.js");
+  assert.equal(combineUnread(undefined, 2), 2);
+  assert.equal(combineUnread(2, 3), 5);
+  assert.equal(combineUnread(0, 0), 0);
+  assert.equal(combineUnread(0, -1), -1);
+  assert.equal(combineUnread(-1, 4), 4);
+});

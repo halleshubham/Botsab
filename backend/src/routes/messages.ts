@@ -248,7 +248,8 @@ router.post("/read", async (req: Request, res: Response) => {
   }
 
   await meta.socket.readMessages(keys);
-  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))]);
+  await markChatsRead(req.params.instanceId, [...new Set(keys.map((k) => k.remoteJid))],
+    (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid));
   res.json({ success: true });
 });
 

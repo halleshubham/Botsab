@@ -19,6 +19,7 @@ import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
 import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats } from "../services/chatStore.js";
+import { saveContacts as saveContactsFor, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 
@@ -160,6 +161,8 @@ class SessionManager {
     // (disconnected, logged out or replaced) must not delete or overwrite the
     // live session, or the dashboard shows "connected" while sends find no session.
     const isCurrent = () => this.sessions.get(instanceId) === meta;
+    // The phone number behind a LID, from Baileys' mapping store
+    const pnForLid = (lid: string) => socket.signalRepository.lidMapping.getPNForLID(lid);
 
     socket.ev.on("creds.update", saveCreds);
 
@@ -239,13 +242,14 @@ class SessionManager {
           // Chat list: last message, and the chat's name/phone when we learn them
           recordMessage(instanceId, {
             chat,
+            chatAlt: (msg.key as typeof msg.key & { remoteJidAlt?: string }).remoteJidAlt ?? null,
             isGroup: chat.endsWith("@g.us"),
             text: item.text ?? (item.media ? `[${item.media.type}]` : null),
             fromMe: item.fromMe,
             timestamp: item.timestamp,
             senderName: item.senderName,
             senderPhone: item.senderPhone,
-          }).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
+          }, pnForLid).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }
 
@@ -319,28 +323,8 @@ class SessionManager {
 
     // Persist contacts to DB so the UI can offer a "pick from phone contacts" picker.
     // Only store regular @s.whatsapp.net JIDs (not groups, broadcasts, or status).
-    // A contact's ID can be its LID, with the phone-number JID alongside
-    const saveContacts = async (contacts: { id: string; phoneNumber?: string; name?: string; notify?: string }[]) => {
-      const rows = contacts
-        .map((c) => ({ c, pn: c.id.endsWith("@s.whatsapp.net") ? c.id : c.phoneNumber?.endsWith("@s.whatsapp.net") ? c.phoneNumber : null }))
-        .filter((x): x is typeof x & { pn: string } => !!x.pn)
-        .map(({ c, pn }) => ({
-          id: crypto.randomUUID(),
-          instance_id: instanceId,
-          jid: pn,
-          phone_number: pn.split(":")[0].split("@")[0],
-          name: c.name ?? null,
-          notify: c.notify ?? null,
-          updated_at: new Date(),
-        }));
-      for (let i = 0; i < rows.length; i += 500) {
-        await db("whatsapp_contacts")
-          .insert(rows.slice(i, i + 500))
-          .onConflict(["instance_id", "jid"])
-          .merge(["name", "notify", "updated_at"])
-          .catch(() => {});
-      }
-    };
+    const saveContacts = (contacts: ContactLike[]) =>
+      saveContactsFor(instanceId, contacts).catch((err) => logger.warn({ instanceId, err }, "Could not save contacts"));
 
     socket.ev.on("contacts.upsert", async (contacts) => {
       await saveContacts(contacts);
@@ -352,16 +336,16 @@ class SessionManager {
     const logChatErr = (err: unknown) => logger.warn({ instanceId, err }, "Could not update chat list");
     socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
       await saveContacts(contacts ?? []);
-      await upsertSyncedChats(instanceId, chats ?? []).catch(logChatErr);
+      await upsertSyncedChats(instanceId, chats ?? [], pnForLid).catch(logChatErr);
     });
     socket.ev.on("chats.upsert", async (chats) => {
-      await upsertSyncedChats(instanceId, chats).catch(logChatErr);
+      await upsertSyncedChats(instanceId, chats, pnForLid).catch(logChatErr);
     });
     socket.ev.on("chats.update", async (updates) => {
-      await applyChatUpdates(instanceId, updates).catch(logChatErr);
+      await applyChatUpdates(instanceId, updates, pnForLid).catch(logChatErr);
     });
     socket.ev.on("chats.delete", async (jids) => {
-      await deleteChats(instanceId, jids).catch(logChatErr);
+      await deleteChats(instanceId, jids, pnForLid).catch(logChatErr);
     });
 
     socket.ev.on("contacts.update", async (updates) => {

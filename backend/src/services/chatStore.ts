@@ -19,6 +19,17 @@ export function isListableChat(jid: string | null | undefined): jid is string {
 
 const digits = (s: unknown) => String(s ?? "").replace(/\D/g, "");
 const phoneOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? digits(jid.split("@")[0].split(":")[0]) : null);
+const nowS = () => Math.floor(Date.now() / 1000);
+
+/** Looks up the phone-number JID behind a LID (Baileys' LID mapping store). */
+export type PnResolver = (lid: string) => Promise<string | null>;
+
+/** "9198…", "9198…:3@s.whatsapp.net" or "9198…@s.whatsapp.net" → "9198…@s.whatsapp.net" */
+export function toPnJid(pn: string | null | undefined): string | null {
+  if (!pn) return null;
+  const d = digits(String(pn).split("@")[0].split(":")[0]);
+  return d ? `${d}@s.whatsapp.net` : null;
+}
 
 /** New unread count after a chats.update change (null/undefined = no change). */
 export function applyUnreadChange(current: number, change: number | null | undefined): number {
@@ -28,8 +39,51 @@ export function applyUnreadChange(current: number, change: number | null | undef
   return current > 0 ? current : -1; // marked unread: keep a real count if we have one
 }
 
+/** Two counts for one person (their LID and phone-number chats count different messages). */
+export function combineUnread(a: number | undefined, b: number): number {
+  if (a === undefined) return b;
+  const sum = Math.max(a, 0) + Math.max(b, 0);
+  return sum > 0 ? sum : Math.min(a, b); // both zero or marked unread (-1)
+}
+
+/**
+ * WhatsApp addresses one person by a phone-number JID or a LID. Direct chats
+ * are stored under the phone-number JID whenever it is known (given, or from
+ * Baileys' LID mapping), so a person is one chat. A row kept under the LID
+ * before the mapping was known is folded into it.
+ */
+export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, resolve?: PnResolver): Promise<string> {
+  if (!jid.endsWith("@lid")) return jid;
+  let pnJid = toPnJid(pn);
+  if (!pnJid && resolve) pnJid = toPnJid(await resolve(jid).catch(() => null));
+  if (!pnJid) return jid;
+  await foldAlias(instanceId, jid, pnJid);
+  return pnJid;
+}
+
+async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Promise<void> {
+  await db.transaction(async (trx) => {
+    const [old] = await trx("chats").where({ instance_id: instanceId, jid: lidJid }).delete().returning("*");
+    if (!old) return;
+    await trx("chats")
+      .insert({ ...old, jid: pnJid, phone: phoneOf(pnJid), updated_at: new Date() })
+      .onConflict(["instance_id", "jid"])
+      .merge({
+        // the two rows counted different messages
+        unread_count: trx.raw("CASE WHEN chats.unread_count = -1 AND excluded.unread_count <= 0 THEN -1 ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
+        unread_changed_at: trx.raw("GREATEST(chats.unread_changed_at, excluded.unread_changed_at)"),
+        name: trx.raw("COALESCE(chats.name, excluded.name)"),
+        last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
+        last_message_from_me: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
+        last_message_at: trx.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
+        updated_at: trx.raw("excluded.updated_at"),
+      });
+  });
+}
+
 type SyncedChat = {
   id?: string | null;
+  pnJid?: string | null;
   name?: string | null;
   unreadCount?: number | null;
   archived?: boolean | null;
@@ -38,58 +92,91 @@ type SyncedChat = {
 const toSeconds = (t: SyncedChat["conversationTimestamp"]) =>
   t == null ? null : typeof t === "number" ? t : Number(t.toNumber());
 
-/** Chats from sync: their unread count is a total, so it replaces ours. */
-export async function upsertSyncedChats(instanceId: string, chats: SyncedChat[]): Promise<void> {
-  const rows = chats
-    .filter((c) => isListableChat(c.id))
-    .map((c) => ({
+/**
+ * Chats from a history sync or chats.upsert. Only the fields a chat carries
+ * are written (a partial upsert doesn't reset others). Its unread count is a
+ * total from WhatsApp, but sync arrives in chunks, possibly minutes late: it
+ * replaces our count only if the count never changed live, or the sync knows
+ * of a newer message than we do.
+ */
+export async function upsertSyncedChats(instanceId: string, chats: SyncedChat[], resolve?: PnResolver): Promise<void> {
+  // One row per chat (a person may appear under both IDs in one batch)
+  const byJid = new Map<string, { jid: string; name: string | null; unread?: number; archived?: boolean; at: number | null }>();
+  for (const c of chats) {
+    if (!isListableChat(c.id)) continue;
+    const jid = await canonicalChatId(instanceId, c.id, c.pnJid, resolve);
+    const at = toSeconds(c.conversationTimestamp);
+    const prev = byJid.get(jid);
+    byJid.set(jid, {
+      jid,
+      name: c.name ?? prev?.name ?? null,
+      unread: typeof c.unreadCount === "number" ? combineUnread(prev?.unread, c.unreadCount) : prev?.unread,
+      archived: typeof c.archived === "boolean" ? c.archived : prev?.archived,
+      at: Math.max(at ?? 0, prev?.at ?? 0) || null,
+    });
+  }
+
+  // Rows carrying the same fields share one INSERT … ON CONFLICT
+  const groups = new Map<string, typeof byJid extends Map<string, infer V> ? V[] : never>();
+  for (const c of byJid.values()) {
+    const k = `${c.unread !== undefined}:${c.archived !== undefined}`;
+    groups.set(k, [...(groups.get(k) ?? []), c]);
+  }
+  for (const [k, list] of groups) {
+    const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
+    const merge: Record<string, unknown> = {
+      name: db.raw("COALESCE(excluded.name, chats.name)"),
+      phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
+      last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
+      updated_at: db.raw("excluded.updated_at"),
+    };
+    if (hasUnread) {
+      merge.unread_count = db.raw(
+        "CASE WHEN chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.unread_count ELSE chats.unread_count END"
+      );
+    }
+    if (hasArchived) merge.archived = db.raw("excluded.archived");
+    const rows = list.map((c) => ({
       instance_id: instanceId,
-      jid: c.id as string,
-      phone: phoneOf(c.id as string),
-      name: c.name ?? null,
-      is_group: (c.id as string).endsWith("@g.us"),
-      unread_count: typeof c.unreadCount === "number" ? c.unreadCount : 0,
-      archived: !!c.archived,
-      last_message_at: toSeconds(c.conversationTimestamp),
+      jid: c.jid,
+      phone: phoneOf(c.jid),
+      name: c.name,
+      is_group: c.jid.endsWith("@g.us"),
+      unread_count: c.unread ?? 0,
+      archived: c.archived ?? false,
+      last_message_at: c.at,
       updated_at: new Date(),
     }));
-  for (let i = 0; i < rows.length; i += 500) {
-    await db("chats")
-      .insert(rows.slice(i, i + 500))
-      .onConflict(["instance_id", "jid"])
-      .merge({
-        unread_count: db.raw("excluded.unread_count"),
-        archived: db.raw("excluded.archived"),
-        name: db.raw("COALESCE(excluded.name, chats.name)"),
-        phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
-        last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
-        updated_at: db.raw("excluded.updated_at"),
-      });
+    for (let i = 0; i < rows.length; i += 500) {
+      await db("chats").insert(rows.slice(i, i + 500)).onConflict(["instance_id", "jid"]).merge(merge);
+    }
   }
 }
 
 type ChatChange = { id?: string | null; unreadCount?: number | null; archived?: boolean | null; name?: string | null };
 
 /** chats.update: unread count changes are applied atomically in SQL, so concurrent events add up. */
-export async function applyChatUpdates(instanceId: string, updates: ChatChange[]): Promise<void> {
+export async function applyChatUpdates(instanceId: string, updates: ChatChange[], resolve?: PnResolver): Promise<void> {
   for (const u of updates) {
     if (!isListableChat(u.id)) continue;
-    const jid = u.id;
+    const jid = await canonicalChatId(instanceId, u.id, null, resolve);
     const change = u.unreadCount;
-    const initial = applyUnreadChange(0, change);
+    const counted = change !== null && change !== undefined;
     const merge: Record<string, unknown> = { updated_at: new Date() };
-    if (change !== null && change !== undefined) {
+    if (counted) {
       merge.unread_count =
         change > 0 ? db.raw("GREATEST(chats.unread_count, 0) + ?", [change])
         : change === 0 ? 0
         : db.raw("CASE WHEN chats.unread_count > 0 THEN chats.unread_count ELSE -1 END");
+      merge.unread_changed_at = nowS();
     }
     if (typeof u.archived === "boolean") merge.archived = u.archived;
     if (u.name) merge.name = u.name;
     await db("chats")
       .insert({
         instance_id: instanceId, jid, phone: phoneOf(jid), name: u.name ?? null, is_group: jid.endsWith("@g.us"),
-        unread_count: initial, archived: !!u.archived, updated_at: new Date(),
+        unread_count: applyUnreadChange(0, change), unread_changed_at: counted ? nowS() : null,
+        archived: !!u.archived, updated_at: new Date(),
       })
       .onConflict(["instance_id", "jid"])
       .merge(merge);
@@ -99,16 +186,22 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
 /** Every message: keeps the chat's last message, and its name/phone when we learn them. */
 export async function recordMessage(
   instanceId: string,
-  m: { chat: string; isGroup: boolean; text: string | null; fromMe: boolean; timestamp: number | null; senderName?: string | null; senderPhone?: string | null }
+  m: {
+    chat: string; chatAlt?: string | null; isGroup: boolean; text: string | null; fromMe: boolean; timestamp: number | null;
+    senderName?: string | null; senderPhone?: string | null;
+  },
+  resolve?: PnResolver
 ): Promise<void> {
   if (!isListableChat(m.chat)) return;
-  const at = m.timestamp ?? Math.floor(Date.now() / 1000);
+  // the chat's phone-number JID: the message's alternate ID, or (from them) the sender's number
+  const pn = m.isGroup ? null : m.chatAlt ?? (!m.fromMe ? m.senderPhone : null);
+  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, resolve);
+  const at = m.timestamp ?? nowS();
   // A direct chat is named after the other person: their pushName, only from their own messages
   const name = !m.isGroup && !m.fromMe ? m.senderName ?? null : null;
-  const phone = !m.isGroup ? (m.fromMe ? phoneOf(m.chat) : digits(m.senderPhone) || phoneOf(m.chat)) : null;
   await db("chats")
     .insert({
-      instance_id: instanceId, jid: m.chat, phone, name, is_group: m.isGroup, unread_count: 0,
+      instance_id: instanceId, jid: chat, phone: m.isGroup ? null : phoneOf(chat), name, is_group: m.isGroup, unread_count: 0,
       last_message_at: at, last_message_text: m.text, last_message_from_me: m.fromMe, updated_at: new Date(),
     })
     .onConflict(["instance_id", "jid"])
@@ -123,14 +216,25 @@ export async function recordMessage(
     });
 }
 
-export async function markChatsRead(instanceId: string, jids: string[]): Promise<void> {
-  if (jids.length === 0) return;
-  await db("chats").where({ instance_id: instanceId }).whereIn("jid", jids).update({ unread_count: 0, updated_at: new Date() });
+/** Both forms of each chat's ID, so a read or delete reaches the row whichever form it is stored under. */
+async function bothForms(instanceId: string, jids: string[], resolve?: PnResolver): Promise<string[]> {
+  const all = new Set<string>();
+  for (const j of jids) {
+    all.add(j);
+    if (j.endsWith("@lid")) all.add(await canonicalChatId(instanceId, j, null, resolve));
+  }
+  return [...all];
 }
 
-export async function deleteChats(instanceId: string, jids?: string[]): Promise<void> {
+export async function markChatsRead(instanceId: string, jids: string[], resolve?: PnResolver): Promise<void> {
+  if (jids.length === 0) return;
+  await db("chats").where({ instance_id: instanceId }).whereIn("jid", await bothForms(instanceId, jids, resolve))
+    .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
+}
+
+export async function deleteChats(instanceId: string, jids?: string[], resolve?: PnResolver): Promise<void> {
   const q = db("chats").where({ instance_id: instanceId });
-  if (jids) q.whereIn("jid", jids);
+  if (jids) q.whereIn("jid", await bothForms(instanceId, jids, resolve));
   await q.delete();
 }
 
