@@ -11,6 +11,7 @@ import {
   serialize,
   updateWebhook,
 } from "../webhooks/store.js";
+import { listChats } from "../services/chatStore.js";
 import {
   enqueueCampaign,
   cancelCampaign,
@@ -600,6 +601,23 @@ export function createBotsabMcpServer(userId: string): McpServer {
           .select("jid", "phone_number", "name", "notify")
           .limit(50);
         return ok(rows);
+      } catch (e) { return err((e as Error).message); }
+    }
+  );
+
+  server.tool(
+    "list_chats",
+    "List an instance's chats newest first with unread counts and the last message. Use unread=true, type='direct' for unread personal (non-group) chats. Counts come from WhatsApp's sync: the full chat list arrives when the device is linked, later chats as messages arrive.",
+    {
+      instanceId: z.string().describe("Instance ID"),
+      unread: z.boolean().optional().describe("Only chats with unread messages (default false)"),
+      type: z.enum(["all", "direct", "group"]).optional().describe("direct = personal chats, group = groups (default all)"),
+      limit: z.number().int().min(1).max(500).optional().describe("Max chats (default 100)"),
+    },
+    async ({ instanceId, unread, type, limit }) => {
+      try {
+        await ownsInstance(userId, instanceId);
+        return ok(await listChats(instanceId, { unread: !!unread, type: type ?? "all", limit: limit ?? 100, includeArchived: true }));
       } catch (e) { return err((e as Error).message); }
     }
   );

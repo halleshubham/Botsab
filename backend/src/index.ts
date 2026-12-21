@@ -13,6 +13,7 @@ import { errorHandler } from "./utils/errors.js";
 import { logger } from "./utils/logger.js";
 import { requireApiKey } from "./auth/middleware.js";
 import { startUploadsCleanup } from "./services/uploadsCleanup.js";
+import { startChatsCleanup } from "./services/chatStore.js";
 
 import authRouter from "./routes/auth.js";
 import keysRouter from "./routes/keys.js";
@@ -27,6 +28,7 @@ import groupListsRouter from "./routes/groupLists.js";
 import campaignsRouter from "./routes/campaigns.js";
 import phoneContactsRouter from "./routes/phoneContacts.js";
 import mediaRouter from "./routes/media.js";
+import chatsRouter from "./routes/chats.js";
 import oauthRouter from "./routes/oauth.js";
 import mcpRouter from "./mcp/router.js";
 
@@ -72,6 +74,7 @@ app.use("/keys", keysRouter);
 app.use("/instances", instancesRouter);
 app.use("/instances/:instanceId", connectRouter);
 app.use("/instances/:instanceId/messages", messagesRouter);
+app.use("/instances/:instanceId/chats", chatsRouter);
 app.use("/instances/:instanceId/groups", groupsRouter);
 app.use("/instances/:instanceId/webhook", legacyWebhookRouter);
 app.use("/instances/:instanceId/webhooks", webhooksRouter);
@@ -141,6 +144,7 @@ app.listen(config.port, async () => {
   await cleanupStaleCampaigns();
   await restoreActiveSessions();
   startUploadsCleanup();
+  startChatsCleanup();
   logger.info({ port: config.port }, "Botsab API running");
 });
 

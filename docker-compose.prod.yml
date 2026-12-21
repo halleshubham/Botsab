@@ -44,6 +44,7 @@ services:
       UPLOADS_RETENTION_DAYS: ${UPLOADS_RETENTION_DAYS:-7}
       TIMEZONE: ${TIMEZONE:-Asia/Kolkata}
       WA_VERSION: ${WA_VERSION:-}
+      CHAT_RETENTION_DAYS: ${CHAT_RETENTION_DAYS:-90}
     volumes:
       - sessions_data:/app/sessions
       - uploads_data:/app/uploads

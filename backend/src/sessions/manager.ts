@@ -18,6 +18,8 @@ import { enrichMessage, normalizeJid } from "../services/incoming.js";
 import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
+import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats } from "../services/chatStore.js";
+import { saveContacts as saveContactsFor, updateContacts, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 
@@ -159,6 +161,11 @@ class SessionManager {
     // (disconnected, logged out or replaced) must not delete or overwrite the
     // live session, or the dashboard shows "connected" while sends find no session.
     const isCurrent = () => this.sessions.get(instanceId) === meta;
+    // Phone number <-> LID, from Baileys' mapping store (no network lookups)
+    const ids = {
+      pnForLid: (lid: string) => socket.signalRepository.lidMapping.getPNForLID(lid),
+      lidForPn: (pn: string) => socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
+    };
 
     socket.ev.on("creds.update", saveCreds);
 
@@ -219,6 +226,7 @@ class SessionManager {
             logger.error({ instanceId, err }, "Reconnection failed");
           }), delay);
         } else {
+          this.clearChatsAfterLogout(instanceId);
           await fs.rm(sessionsDir, { recursive: true, force: true });
         }
       }
@@ -232,7 +240,21 @@ class SessionManager {
         const chat = msg.key.remoteJid;
         if (!chat || chat === "status@broadcast") continue;
         const item = toContextMessage(msg, botIds);
-        if (item) messageBuffer.add(instanceId, chat, item);
+        if (item) {
+          messageBuffer.add(instanceId, chat, item);
+          if (!isCurrent()) continue; // logged out / replaced: don't recreate its chat list
+          // Chat list: last message, and the chat's name/phone when we learn them
+          recordMessage(instanceId, {
+            chat,
+            chatAlt: (msg.key as typeof msg.key & { remoteJidAlt?: string }).remoteJidAlt ?? null,
+            isGroup: chat.endsWith("@g.us"),
+            text: item.text ?? (item.media ? `[${item.media.type}]` : null),
+            fromMe: item.fromMe,
+            timestamp: item.timestamp,
+            senderName: item.senderName,
+            senderPhone: item.senderPhone,
+          }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
+        }
       }
 
       if (type !== "notify") return;
@@ -305,40 +327,52 @@ class SessionManager {
 
     // Persist contacts to DB so the UI can offer a "pick from phone contacts" picker.
     // Only store regular @s.whatsapp.net JIDs (not groups, broadcasts, or status).
+    const saveContacts = (contacts: ContactLike[]) =>
+      saveContactsFor(instanceId, contacts).catch((err) => logger.warn({ instanceId, err }, "Could not save contacts"));
+
     socket.ev.on("contacts.upsert", async (contacts) => {
-      const rows = contacts
-        .filter((c) => c.id.endsWith("@s.whatsapp.net"))
-        .map((c) => ({
-          id: crypto.randomUUID(),
-          instance_id: instanceId,
-          jid: c.id,
-          phone_number: c.id.split(":")[0].split("@")[0],
-          name: c.name ?? null,
-          notify: c.notify ?? null,
-          updated_at: new Date(),
-        }));
-      if (rows.length === 0) return;
-      await db("whatsapp_contacts")
-        .insert(rows)
-        .onConflict(["instance_id", "jid"])
-        .merge(["name", "notify", "updated_at"])
-        .catch(() => {});
+      await saveContacts(contacts);
+    });
+
+    // Chat list with unread counts (see services/chatStore.ts). The full list
+    // arrives with the history sync when a device is linked; after that,
+    // chats.update keeps counts current.
+    const logChatErr = (err: unknown) => logger.warn({ instanceId, err }, "Could not update chat list");
+    socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
+      await saveContacts(contacts ?? []);
+      if (!isCurrent()) return;
+      await upsertSyncedChats(instanceId, chats ?? [], ids, "history").catch(logChatErr);
+    });
+    socket.ev.on("chats.upsert", async (chats) => {
+      if (!isCurrent()) return;
+      await upsertSyncedChats(instanceId, chats, ids, "upsert").catch(logChatErr);
+    });
+    socket.ev.on("chats.update", async (updates) => {
+      if (!isCurrent()) return;
+      await applyChatUpdates(instanceId, updates, ids).catch(logChatErr);
+    });
+    socket.ev.on("chats.delete", async (jids) => {
+      if (!isCurrent()) return;
+      await deleteChats(instanceId, jids, ids).catch(logChatErr);
     });
 
     socket.ev.on("contacts.update", async (updates) => {
-      for (const upd of updates) {
-        if (!upd.id || !upd.id.endsWith("@s.whatsapp.net")) continue;
-        const patch: Record<string, unknown> = { updated_at: new Date() };
-        if (upd.name !== undefined) patch.name = upd.name;
-        if (upd.notify !== undefined) patch.notify = upd.notify;
-        db("whatsapp_contacts")
-          .where({ instance_id: instanceId, jid: upd.id })
-          .update(patch)
-          .catch(() => {});
-      }
+      await updateContacts(instanceId, updates as Partial<ContactLike>[])
+        .catch((err) => logger.warn({ instanceId, err }, "Could not update contacts"));
       this.emit(instanceId, "contact.update", { updates });
       await webhookDispatcher.send(instanceId, "contact.update", { updates: updates as unknown as Record<string, unknown>[] });
     });
+  }
+
+  // Logout: clear the chat list now, and again shortly after for writes from
+  // the closing socket already in flight - unless the instance is linked again
+  // by then (its new chat list must stay)
+  private clearChatsAfterLogout(instanceId: InstanceId) {
+    deleteChats(instanceId).catch(() => {});
+    setTimeout(() => {
+      if (this.sessions.has(instanceId) || this.opening.has(instanceId)) return;
+      deleteChats(instanceId).catch(() => {});
+    }, 10_000).unref();
   }
 
   getSession(instanceId: InstanceId): SessionMeta | undefined {
@@ -363,6 +397,7 @@ class SessionManager {
     messageBuffer.clear(instanceId);
     await this.syncStatus(instanceId, "disconnected");
     if (purge) {
+      this.clearChatsAfterLogout(instanceId);
       await fs.rm(meta.sessionsDir, { recursive: true, force: true });
     }
   }
