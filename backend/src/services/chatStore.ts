@@ -223,6 +223,8 @@ export async function recordMessage(
     senderName?: string | null; senderPhone?: string | null;
     /** the message's WhatsApp key: id, and the sender in groups */
     id?: string | null; participant?: string | null;
+    /** our own message sent from the phone: replying means the chat was read */
+    readsChat?: boolean;
   },
   ids?: IdResolver
 ): Promise<void> {
@@ -253,6 +255,14 @@ export async function recordMessage(
       last_message_key_jid: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_jid ELSE chats.last_message_key_jid END"),
       last_message_participant: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_participant ELSE chats.last_message_participant END"),
       last_message_key_at: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_key_at ELSE chats.last_message_key_at END"),
+      // Replying from the phone reads the chat (WhatsApp doesn't always sync a
+      // separate read): our own newest message sets the count to 0
+      ...(m.readsChat
+        ? {
+            unread_count: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN 0 ELSE chats.unread_count END"),
+            unread_changed_at: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN ? ELSE chats.unread_changed_at END", [nowS()]),
+          }
+        : {}),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       name: db.raw("COALESCE(chats.name, excluded.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),

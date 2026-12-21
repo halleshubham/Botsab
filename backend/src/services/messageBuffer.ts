@@ -90,6 +90,12 @@ export class MessageBuffer {
     };
   }
 
+  /** The chat's newest `n` messages still in memory, oldest first */
+  recent(instanceId: string, chatJid: string, n: number): ContextMessage[] {
+    const list = this.fresh(this.chats.get(instanceId)?.get(chatJid) ?? []);
+    return n > 0 ? list.slice(-n).map((e) => e.item) : [];
+  }
+
   clear(instanceId: string): void {
     this.chats.delete(instanceId);
   }

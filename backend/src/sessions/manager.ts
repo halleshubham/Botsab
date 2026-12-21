@@ -255,6 +255,8 @@ class SessionManager {
             senderPhone: item.senderPhone,
             id: item.id,
             participant: msg.key.participant ?? null,
+            // sent from the phone (Botsab's own sends arrive as "append")
+            readsChat: type === "notify" && !!msg.key.fromMe,
           }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }

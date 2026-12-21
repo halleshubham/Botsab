@@ -12,6 +12,7 @@ import {
   updateWebhook,
 } from "../webhooks/store.js";
 import { listChats } from "../services/chatStore.js";
+import { chatMessages } from "../services/chatMessages.js";
 import { markReadAfterReply } from "../services/chatRead.js";
 import {
   enqueueCampaign,
@@ -627,6 +628,23 @@ export function createBotsabMcpServer(userId: string): McpServer {
       try {
         await ownsInstance(userId, instanceId);
         return ok(await listChats(instanceId, { unread: !!unread, type: type ?? "all", limit: limit ?? 100, includeArchived: true }));
+      } catch (e) { return err((e as Error).message); }
+    }
+  );
+
+  server.tool(
+    "get_chat_messages",
+    "A chat's recent messages, oldest first, each with a key to quote in a reply. From Botsab's memory only: the last 50 messages per chat, 24 h, since Botsab last started (older messages aren't available).",
+    {
+      instanceId: z.string().describe("Instance ID"),
+      jid: z.string().describe("Chat ID from list_chats (…@s.whatsapp.net, …@lid or …@g.us)"),
+      limit: z.number().int().min(1).max(50).optional().describe("Max messages (default 20)"),
+    },
+    async ({ instanceId, jid, limit }) => {
+      try {
+        await ownsInstance(userId, instanceId);
+        const result = await chatMessages(instanceId, jid, limit ?? 20);
+        return result ? ok(result) : err("Not a chat ID");
       } catch (e) { return err((e as Error).message); }
     }
   );
