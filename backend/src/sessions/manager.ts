@@ -18,7 +18,7 @@ import { enrichMessage, normalizeJid } from "../services/incoming.js";
 import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
-import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats } from "../services/chatStore.js";
+import { applyChatUpdates, deleteChats, recordMessage, setGroupNames, upsertSyncedChats } from "../services/chatStore.js";
 import { saveContacts as saveContactsFor, updateContacts, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
@@ -198,6 +198,15 @@ class SessionManager {
         await webhookDispatcher.send(instanceId, "connection.open", { phone });
         logger.info({ instanceId, phone }, "Instance connected");
 
+        // Group names for the chat list: chats only carry a group's id
+        void socket.groupFetchAllParticipating()
+          .then(async (groups) => {
+            if (!isCurrent()) return;
+            for (const g of Object.values(groups)) groupCache.set(g.id, g);
+            await setGroupNames(instanceId, Object.values(groups));
+          })
+          .catch((err) => logger.warn({ instanceId, err }, "Could not fetch group names"));
+
         // Start human-like presence cycling (2–8 min initial delay to avoid
         // an immediate "available" burst right after connect)
         meta.presenceActive = true;
@@ -257,6 +266,7 @@ class SessionManager {
             participant: msg.key.participant ?? null,
             // sent from the phone (Botsab's own sends arrive as "append")
             readsChat: type === "notify" && !!msg.key.fromMe,
+            groupName: chat.endsWith("@g.us") ? (groupCache.get(chat) as { subject?: string } | undefined)?.subject ?? null : null,
           }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }
@@ -309,6 +319,12 @@ class SessionManager {
       await webhookDispatcher.send(instanceId, "message.receipt", { updates: updates as unknown as Record<string, unknown>[] });
     });
 
+    socket.ev.on("groups.upsert", async (groups) => {
+      if (!isCurrent()) return;
+      for (const g of groups) groupCache.set(g.id, g);
+      await setGroupNames(instanceId, groups).catch((err) => logger.warn({ instanceId, err }, "Could not update group names"));
+    });
+
     socket.ev.on("groups.update", async (updates) => {
       for (const event of updates) {
         if (event.id) {
@@ -318,6 +334,9 @@ class SessionManager {
           } catch {}
         }
       }
+      // renamed groups: keep the chat list's names current
+      await setGroupNames(instanceId, updates.map((u) => ({ id: u.id, subject: u.subject ?? (groupCache.get(u.id ?? "") as { subject?: string } | undefined)?.subject })))
+        .catch((err) => logger.warn({ instanceId, err }, "Could not update group names"));
       this.emit(instanceId, "group.update", { updates });
       await webhookDispatcher.send(instanceId, "group.update", { updates: updates as unknown as Record<string, unknown>[] });
     });
@@ -342,14 +361,22 @@ class SessionManager {
     // arrives with the history sync when a device is linked; after that,
     // chats.update keeps counts current.
     const logChatErr = (err: unknown) => logger.warn({ instanceId, err }, "Could not update chat list");
+    // synced group chats carry no name when the sync has none: use the
+    // subjects fetched on connect
+    const nameGroups = (chats: { id?: string | null }[]) =>
+      setGroupNames(instanceId, chats.filter((c) => c.id?.endsWith("@g.us")).map((c) => ({
+        id: c.id, subject: (groupCache.get(c.id!) as { subject?: string } | undefined)?.subject,
+      }))).catch(logChatErr);
     socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
       await saveContacts(contacts ?? []);
       if (!isCurrent()) return;
       await upsertSyncedChats(instanceId, chats ?? [], ids, "history").catch(logChatErr);
+      await nameGroups(chats ?? []);
     });
     socket.ev.on("chats.upsert", async (chats) => {
       if (!isCurrent()) return;
       await upsertSyncedChats(instanceId, chats, ids, "upsert").catch(logChatErr);
+      await nameGroups(chats);
     });
     socket.ev.on("chats.update", async (updates) => {
       if (!isCurrent()) return;
