@@ -26,8 +26,8 @@ export type ChatReadResult = {
  * - sends read receipts (blue ticks) for its unread messages Botsab still has
  *   in memory (recent messages, 24 h)
  * - sets its unread count to 0
- * If WhatsApp doesn't mark the chat read (refused, or no answer in 10 s), it
- * throws 502 and the count stays as it was. With no known message there is
+ * If WhatsApp refuses, it throws 502 and nothing changes; if it doesn't answer
+ * within 10 s, 504 (the read may still go through). With no known message there is
  * nothing to tell WhatsApp, and the chat is only cleared in Botsab.
  */
 export async function markChatRead(instanceId: string, raw: string): Promise<ChatReadResult> {
@@ -42,7 +42,8 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
     lidForPn: (pn: string) => lidMap.getLIDForPN(pn, { useUSync: false }),
   };
 
-  const rows = await findChatRows(instanceId, jid, ids);
+  // inside the chat lock: the lookup may fold a LID row into the number row
+  const rows = await withChatLock(instanceId, () => findChatRows(instanceId, jid, ids));
   if (rows.length === 0) throw new AppError(404, "Chat not in the chat list (see GET /chats)");
   const chat = rows[0]; // the one with the newest message (a person may still have a LID row and a number row)
 
@@ -76,6 +77,7 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   let syncedToPhone = false;
   let syncMode: "message" | "timeRange" | undefined;
   let syncError: string | undefined;
+  let syncTimedOut = false;
   const otherSyncErrors: string[] = [];
   const cleared: typeof rows = [];
   // the main chat first: if WhatsApp doesn't mark it read, nothing else is touched
@@ -107,7 +109,10 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
       const raw = err instanceof Error ? err.message : String(err);
       // a timed-out request may still reach WhatsApp: its outcome is unknown
       const message = /timed out/.test(raw) ? `${raw} (WhatsApp may still apply it; check before retrying)` : raw;
-      if (r === chat) syncError = message;
+      if (r === chat) {
+        syncError = message;
+        syncTimedOut = /timed out/.test(raw);
+      }
       else otherSyncErrors.push(`${r.jid}: ${message}`);
       logger.warn({ instanceId, chat: rowJid, err }, "Could not mark chat read on WhatsApp");
     }
@@ -135,12 +140,14 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   // The main chat wasn't marked read: change nothing in Botsab (a 502 means
   // nothing was cleared; a retry starts from the same state)
   if (chat.last_message_at && !syncedToPhone) {
-    throw new AppError(502, `WhatsApp did not mark the chat read: ${syncError}`);
+    // 504: no answer in time, outcome unknown; 502: WhatsApp refused, nothing changed
+    throw syncTimedOut
+      ? new AppError(504, `WhatsApp did not answer in time; it may still mark the chat read: ${syncError}`)
+      : new AppError(502, `WhatsApp did not mark the chat read: ${syncError}`);
   }
-  // After a successful chatModify, Baileys also echoes our read as a chats.update
-  // (unreadCount 0, emitOwnEvents), which zeroes the row through the normal
-  // event path; clearUnread below treats that echo as a reset and keeps any
-  // message that arrived since.
+  // During chatModify, Baileys echoes our read as a chats.update (unreadCount 0,
+  // emitOwnEvents), which zeroes the row through the normal event path; the
+  // reset it records makes clearUnread below keep any message that arrived since.
   await withChatLock(instanceId, () =>
     clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version }))));
 

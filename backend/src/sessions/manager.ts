@@ -244,7 +244,9 @@ class SessionManager {
           messageBuffer.add(instanceId, chat, item);
           if (!isCurrent()) continue; // logged out / replaced: don't recreate its chat list
           // Chat list: last message, and the chat's name/phone when we learn them
-          withChatLock(instanceId, () => recordMessage(instanceId, {
+          // outside the chat lock: these writes only move forward, and a large
+          // history sync must not hold up reads and chat updates
+          recordMessage(instanceId, {
             chat,
             chatAlt: (msg.key as typeof msg.key & { remoteJidAlt?: string }).remoteJidAlt ?? null,
             isGroup: chat.endsWith("@g.us"),
@@ -255,7 +257,7 @@ class SessionManager {
             senderPhone: item.senderPhone,
             id: item.id,
             participant: msg.key.participant ?? null,
-          }, ids)).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
+          }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }
 
