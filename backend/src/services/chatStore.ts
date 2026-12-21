@@ -21,21 +21,6 @@ const digits = (s: unknown) => String(s ?? "").replace(/\D/g, "");
 const phoneOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? digits(jid.split("@")[0].split(":")[0]) : null);
 const nowS = () => Math.floor(Date.now() / 1000);
 
-/**
- * Chat-list writes of one instance run one at a time, in the order they were
- * queued: Baileys emits events without waiting for async handlers, so
- * otherwise a later event's write could land before an earlier one's.
- */
-const chatQueues = new Map<string, Promise<unknown>>();
-export function withChatLock<T>(instanceId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = chatQueues.get(instanceId) ?? Promise.resolve();
-  const run = prev.catch(() => {}).then(fn);
-  const tail = run.catch(() => {});
-  chatQueues.set(instanceId, tail);
-  void tail.then(() => { if (chatQueues.get(instanceId) === tail) chatQueues.delete(instanceId); });
-  return run;
-}
-
 /** Baileys' LID mapping store, both ways (local lookups only). */
 export type IdResolver = {
   pnForLid?: (lid: string) => Promise<string | null>;
@@ -70,27 +55,21 @@ export function combineUnread(a: number | undefined, b: number): number {
  * Baileys' LID mapping), so a person is one chat. A row kept under the LID
  * before the mapping was known is folded into it.
  */
-export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver, fold = true): Promise<string> {
-  // fold = merge a row kept under the other form into this one. Only callers
-  // holding the chat lock fold (withChatLock); others just resolve the ID.
+export async function canonicalChatId(instanceId: string, jid: string, pn?: string | null, ids?: IdResolver): Promise<string> {
   if (jid.endsWith("@s.whatsapp.net")) {
     jid = toPnJid(jid) ?? jid; // "9198…:3@s.whatsapp.net" (a device) is the same chat
-    if (!fold) return jid;
     // a row kept under this person's LID before the mapping was known
     const lid = ids?.lidForPn ? await ids.lidForPn(jid).catch(() => null) : null;
-    if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lidJidOf(lid), jid);
+    if (lid && lid.endsWith("@lid")) await foldAlias(instanceId, lid.split(":")[0].replace(/@.*/, "") + "@lid", jid);
     return jid;
   }
   if (!jid.endsWith("@lid")) return jid;
   let pnJid = toPnJid(pn);
   if (!pnJid && ids?.pnForLid) pnJid = toPnJid(await ids.pnForLid(jid).catch(() => null));
   if (!pnJid) return jid;
-  if (fold) await foldAlias(instanceId, jid, pnJid);
+  await foldAlias(instanceId, jid, pnJid);
   return pnJid;
 }
-
-/** "123:4@lid" -> "123@lid" */
-export const lidJidOf = (lid: string) => lid.split(":")[0].replace(/@.*/, "") + "@lid";
 
 async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Promise<void> {
   await db.transaction(async (trx) => {
@@ -104,10 +83,6 @@ async function foldAlias(instanceId: string, lidJid: string, pnJid: string): Pro
         // same rule as combineUnread: add real counts, keep "marked unread" (-1) if neither has one
         unread_count: trx.raw("CASE WHEN GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) = 0 THEN LEAST(chats.unread_count, excluded.unread_count) ELSE GREATEST(chats.unread_count, 0) + GREATEST(excluded.unread_count, 0) END"),
         unread_changed_at: trx.raw("GREATEST(chats.unread_changed_at, excluded.unread_changed_at)"),
-        unread_version: trx.raw("GREATEST(chats.unread_version, excluded.unread_version) + 1"),
-        // two rows' counters can't be compared: a fold counts as a reset
-        unread_reset_version: trx.raw("GREATEST(chats.unread_version, excluded.unread_version) + 1"),
-        last_read_at: trx.raw("GREATEST(chats.last_read_at, excluded.last_read_at)"),
         name: trx.raw("COALESCE(chats.name, excluded.name)"),
         last_message_text: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_text ELSE chats.last_message_text END"),
         last_message_from_me: trx.raw("CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
@@ -169,28 +144,13 @@ export async function upsertSyncedChats(
   }
   for (const [k, list] of groups) {
     const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
-    // A sync that knows of a newer message than ours doesn't say which one:
-    // forget the older message's key rather than pair it with the newer time
-    // (the preview text stays: it's still the newest text we know)
-    // (history only: chats.upsert also moves the time for reactions and the like,
-    // which leave the last real message - and its key - unchanged)
-    const newer = source === "history" ? "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)" : "FALSE";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
       phone: db.raw("COALESCE(chats.phone, excluded.phone)"),
-      last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
-      last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
-      last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
-      last_message_key_at: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_at END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };
     if (hasUnread) {
-      const replaces = "chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)";
-      merge.unread_version = db.raw("chats.unread_version + 1");
-      if (source === "history") {
-        merge.unread_reset_version = db.raw(`CASE WHEN ${replaces} THEN chats.unread_version + 1 ELSE chats.unread_reset_version END`);
-      }
       merge.unread_count = source === "history"
         // a total from WhatsApp, unless we changed it live since (and it knows of no newer message)
         ? db.raw("CASE WHEN chats.unread_changed_at IS NULL OR COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0) THEN excluded.unread_count ELSE chats.unread_count END")
@@ -232,10 +192,6 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
         : change === 0 ? 0
         : db.raw("CASE WHEN chats.unread_count > 0 THEN chats.unread_count ELSE -1 END");
       merge.unread_changed_at = nowS();
-      merge.unread_version = db.raw("chats.unread_version + 1");
-      // read (0) or marked unread (-1) resets the count; n > 0 adds to it
-      if (change <= 0) merge.unread_reset_version = db.raw("chats.unread_version + 1");
-      if (change === 0) merge.last_read_at = nowS();
     }
     if (typeof u.archived === "boolean") merge.archived = u.archived;
     if (u.name) merge.name = u.name;
@@ -243,8 +199,6 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
       .insert({
         instance_id: instanceId, jid, phone: phoneOf(jid), name: u.name ?? null, is_group: jid.endsWith("@g.us"),
         unread_count: applyUnreadChange(0, change), unread_changed_at: counted ? nowS() : null,
-        unread_version: counted ? 1 : 0, unread_reset_version: counted && change <= 0 ? 1 : 0,
-        last_read_at: change === 0 ? nowS() : null,
         archived: !!u.archived, updated_at: new Date(),
       })
       .onConflict(["instance_id", "jid"])
@@ -266,8 +220,7 @@ export async function recordMessage(
   if (!isListableChat(m.chat)) return;
   // the chat's phone-number JID: the message's alternate ID, or (from them) the sender's number
   const pn = m.isGroup ? null : m.chatAlt ?? (!m.fromMe ? m.senderPhone : null);
-  // resolve only: recordMessage runs outside the chat lock, so it never folds rows
-  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids, false);
+  const chat = m.isGroup ? m.chat : await canonicalChatId(instanceId, m.chat, pn, ids);
   const at = m.timestamp ?? nowS();
   // A direct chat is named after the other person: their pushName, only from their own messages
   const name = !m.isGroup && !m.fromMe ? m.senderName ?? null : null;
@@ -277,15 +230,14 @@ export async function recordMessage(
       last_message_at: at, last_message_text: m.text, last_message_from_me: m.fromMe,
       // the key only with the message's own time (marking read sends both together)
       last_message_id: m.timestamp ? m.id ?? null : null,
-      last_message_key_jid: m.timestamp ? m.chat : null,
+      last_message_key_jid: m.timestamp && m.id ? m.chat : null,
       last_message_participant: m.timestamp && m.isGroup && !m.fromMe ? m.participant ?? null : null,
       last_message_key_at: m.timestamp && m.id ? m.timestamp : null,
       updated_at: new Date(),
     })
     .onConflict(["instance_id", "jid"])
     .merge({
-      // only move forward: an older message (e.g. from offline delivery) doesn't replace a newer one.
-      // WhatsApp times are whole seconds: within one second the later-arriving message counts as last.
+      // only move forward: an older message (e.g. from offline delivery) doesn't replace a newer one
       last_message_text: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_text ELSE chats.last_message_text END"),
       last_message_from_me: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
       last_message_id: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_id ELSE chats.last_message_id END"),
@@ -300,18 +252,12 @@ export async function recordMessage(
 }
 
 /** Both forms of each chat's ID, so a read or delete reaches the row whichever form it is stored under. */
-async function bothForms(instanceId: string, jids: string[], ids?: IdResolver, fold = true): Promise<string[]> {
+async function bothForms(instanceId: string, jids: string[], ids?: IdResolver): Promise<string[]> {
   const all = new Set<string>();
   for (const j of jids) {
     all.add(j);
     // LID -> its phone-number chat; phone number -> folds a row kept under its LID
-    const canonical = await canonicalChatId(instanceId, j, null, ids, fold);
-    all.add(canonical);
-    if (!fold && canonical.endsWith("@s.whatsapp.net") && ids?.lidForPn) {
-      // not folding: include the LID form so a row still kept under it is found
-      const lid = await ids.lidForPn(canonical).catch(() => null);
-      if (lid && lid.endsWith("@lid")) all.add(lidJidOf(lid));
-    }
+    all.add(await canonicalChatId(instanceId, j, null, ids));
   }
   return [...all];
 }
@@ -327,11 +273,6 @@ export async function markChatsRead(instanceId: string, readPerChat: Record<stri
       .update({
         unread_count: db.raw("CASE WHEN unread_count = -1 THEN 0 ELSE GREATEST(unread_count - ?, 0) END", [n]),
         unread_changed_at: nowS(),
-        // lowering the count isn't a reset: a whole-chat read running at the
-        // same time still clears what it read
-        unread_version: db.raw("unread_version + 1"),
-        // read up to here only once nothing is left unread
-        last_read_at: db.raw("CASE WHEN unread_count <= 0 OR unread_count - ? <= 0 THEN ? ELSE last_read_at END", [n, nowS()]),
         updated_at: new Date(),
       });
   }
@@ -389,8 +330,7 @@ export async function listChats(instanceId: string, opts: { unread: boolean; typ
             text: r.last_message_text,
             fromMe: r.last_message_from_me,
             timestamp: Number(r.last_message_at),
-            // ready for POST /messages/read (null until a message is seen after linking)
-            // a group message from someone else needs its sender to be read
+            // ready to reply to (quoted) or for POST /messages/read; null until a message is seen after linking
             key: r.last_message_id && (!r.is_group || r.last_message_from_me || r.last_message_participant)
               ? { remoteJid: r.last_message_key_jid ?? r.jid, id: r.last_message_id, fromMe: !!r.last_message_from_me, ...(r.last_message_participant ? { participant: r.last_message_participant } : {}) }
               : null,
@@ -428,38 +368,15 @@ export function startChatsCleanup(): void {
   setInterval(run, 60 * 60 * 1000).unref();
 }
 
-/** The chat's rows for this ID, under either of its forms, newest message first (empty if not in the list). */
+/** The chat's rows for this ID, under either of its forms, newest message first. */
 export async function findChatRows(instanceId: string, jid: string, ids?: IdResolver): Promise<Record<string, any>[]> {
-  // read-only (no fold), so it needs no chat lock and never waits behind one
-  const forms = await bothForms(instanceId, [jid], ids, false);
+  const forms = await bothForms(instanceId, [jid], ids);
   return db("chats").where({ instance_id: instanceId }).whereIn("jid", forms).orderByRaw("last_message_at DESC NULLS LAST");
 }
 
-/**
- * The whole chat was read (POST /chats/:jid/read). Per row, against its
- * counters when the read started: no change since -> 0; only new messages
- * since -> just those stay unread; a reset since (e.g. WhatsApp echoing our
- * read, then a new message) -> the count is already current, left as is.
- */
-export async function clearUnread(
-  instanceId: string,
-  rows: { jid: string; unread_count: number; unread_version: number | string }[]
-): Promise<void> {
-  for (const r of rows) {
-    const before = Math.max(r.unread_count, 0);
-    const v = Number(r.unread_version);
-    await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
-      unread_count: db.raw(
-        `CASE WHEN unread_version = ? THEN 0
-              WHEN unread_reset_version > ? THEN unread_count
-              ELSE GREATEST(unread_count - ?, 0) END`,
-        [v, v, before]
-      ),
-      unread_changed_at: nowS(),
-      unread_version: db.raw("unread_version + 1"),
-      unread_reset_version: db.raw("unread_version + 1"),
-      last_read_at: nowS(),
-      updated_at: new Date(),
-    });
-  }
+/** The whole chat was read: its unread count goes to 0. */
+export async function clearUnread(instanceId: string, jids: string[]): Promise<void> {
+  if (jids.length === 0) return;
+  await db("chats").where({ instance_id: instanceId }).whereIn("jid", jids)
+    .update({ unread_count: 0, unread_changed_at: nowS(), updated_at: new Date() });
 }

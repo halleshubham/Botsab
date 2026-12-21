@@ -11,7 +11,8 @@ import { downloadMediaMessage, type proto } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { assertDownloadableMedia, describeMedia, quotedOption } from "../services/incoming.js";
 import { messageBuffer, MAX_MESSAGES_PER_CHAT } from "../services/messageBuffer.js";
-import { markChatsRead, withChatLock } from "../services/chatStore.js";
+import { markChatsRead } from "../services/chatStore.js";
+import { markReadAfterReply } from "../services/chatRead.js";
 import { logger } from "../utils/logger.js";
 
 const router = Router({ mergeParams: true });
@@ -35,7 +36,8 @@ const quotedSchema = z.object({
   fromMe: z.boolean().optional(),
   message: z.record(z.any()).optional(),
 });
-const replyFields = { quoted: quotedSchema.optional() };
+// markRead (POST /send): after sending, mark the chat read (see services/chatRead.ts)
+const replyFields = { quoted: quotedSchema.optional(), markRead: z.boolean().optional() };
 
 const sendSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), to: jidSchema, text: z.string().min(1), ...mentionFields, ...replyFields }),
@@ -116,7 +118,9 @@ router.post("/send", async (req: Request, res: Response) => {
   const body = sendSchema.parse(req.body);
   try {
     const result = await sendSingleMessage(req.params.instanceId, body);
-    res.json(result);
+    // the reply is sent; marking the chat read can't fail it
+    const read = body.markRead ? await markReadAfterReply(req.params.instanceId, body.to, body.quoted) : null;
+    res.json(read ? { ...result, ...read } : result);
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : "Send failed" });
   }
@@ -261,12 +265,10 @@ router.post("/read", async (req: Request, res: Response) => {
     seen.add(id);
     readPerChat[k.remoteJid] = (readPerChat[k.remoteJid] ?? 0) + 1;
   }
-  // not awaited: the response depends only on WhatsApp's read, and the chat
-  // lock may be busy with a large history sync
-  void withChatLock(req.params.instanceId, () => markChatsRead(req.params.instanceId, readPerChat, {
+  await markChatsRead(req.params.instanceId, readPerChat, {
     pnForLid: (lid) => meta.socket.signalRepository.lidMapping.getPNForLID(lid),
     lidForPn: (pn) => meta.socket.signalRepository.lidMapping.getLIDForPN(pn, { useUSync: false }),
-  })).catch((err) => logger.warn({ instanceId: req.params.instanceId, err }, "Could not update chat list after read"));
+  }).catch((err) => logger.warn({ instanceId: req.params.instanceId, err }, "Could not update chat list after read"));
   res.json({ success: true });
 });
 

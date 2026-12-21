@@ -12,7 +12,7 @@ import {
   updateWebhook,
 } from "../webhooks/store.js";
 import { listChats } from "../services/chatStore.js";
-import { markChatRead } from "../services/chatRead.js";
+import { markReadAfterReply } from "../services/chatRead.js";
 import {
   enqueueCampaign,
   cancelCampaign,
@@ -123,8 +123,9 @@ export function createBotsabMcpServer(userId: string): McpServer {
       filename: z.string().optional().describe("Filename (for document)"),
       mimetype: z.string().optional().describe("MIME type (for document)"),
       ptt: z.boolean().optional().describe("Push-to-talk audio (for audio)"),
+      markRead: z.boolean().optional().describe("After sending, mark this chat read (it shows read on the phone; its unread count becomes 0)"),
     },
-    async ({ instanceId, to, type, text, url, caption, filename, mimetype, ptt }) => {
+    async ({ instanceId, to, type, text, url, caption, filename, mimetype, ptt, markRead }) => {
       try {
         await ownsInstance(userId, instanceId);
         const meta = connectedSession(instanceId);
@@ -159,7 +160,8 @@ export function createBotsabMcpServer(userId: string): McpServer {
           jid,
           content as Parameters<typeof meta.socket.sendMessage>[1]
         );
-        return ok({ messageId: result?.key?.id, status: "sent" });
+        const read = markRead ? await markReadAfterReply(instanceId, jid) : null;
+        return ok({ messageId: result?.key?.id, status: "sent", ...(read ?? {}) });
       } catch (e) { return err((e as Error).message); }
     }
   );
@@ -619,21 +621,6 @@ export function createBotsabMcpServer(userId: string): McpServer {
       try {
         await ownsInstance(userId, instanceId);
         return ok(await listChats(instanceId, { unread: !!unread, type: type ?? "all", limit: limit ?? 100, includeArchived: true }));
-      } catch (e) { return err((e as Error).message); }
-    }
-  );
-
-  server.tool(
-    "mark_chat_read",
-    "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (shows read on the phone), sends read receipts for its unread messages Botsab still has in memory, and sets its unread count to 0. Use the jid from list_chats.",
-    {
-      instanceId: z.string().describe("Instance ID"),
-      jid: z.string().describe("Chat ID from list_chats (…@s.whatsapp.net, …@lid or …@g.us)"),
-    },
-    async ({ instanceId, jid }) => {
-      try {
-        await ownsInstance(userId, instanceId);
-        return ok(await markChatRead(instanceId, jid));
       } catch (e) { return err((e as Error).message); }
     }
   );

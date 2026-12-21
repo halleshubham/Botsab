@@ -130,7 +130,7 @@ function buildSections(ctx: CurlCtx): Section[] {
       endpoints: [
         {
           method: "POST", path: "/instances/:instanceId/messages/send — text",
-          description: "Send a text message. JID format: {phone}@s.whatsapp.net or {lid}@lid for DMs (use the remoteJid from the webhook as-is), {id}@g.us for groups.",
+          description: "Send a text message. JID format: {phone}@s.whatsapp.net or {lid}@lid for DMs (use the remoteJid from the webhook as-is), {id}@g.us for groups. Reply to a message with quoted (e.g. lastMessage.key from GET /chats); add \"markRead\": true to also mark the chat read once sent (it shows read on the phone, its unread count becomes 0, and the message replied to gets a read receipt). The response then includes markedRead, with error if marking read failed; the message is sent either way.",
           curl: () =>
             `curl -X POST ${b}/instances/${id}/messages/send \\\n  ${h} \\\n  ${j} \\\n  -d '{\n    "to": "919876543210@s.whatsapp.net",\n    "type": "text",\n    "text": "Hello from Botsab!"\n  }'`,
         },
@@ -354,13 +354,8 @@ function buildSections(ctx: CurlCtx): Section[] {
       endpoints: [
         {
           method: "GET", path: "/instances/:instanceId/chats",
-          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone resets a chat, and POST /messages/read lowers its count by the messages read (send only unread messages there: Botsab does not track which messages were already read).",
+          description: "The instance's chats, newest first, with unread counts and the last message, plus totals. ?unread=true only chats with unread messages (or marked unread); ?type=direct personal chats only (group | all); ?limit= up to 500 (default 100); ?archived=false hides archived chats. Counts follow WhatsApp: the full chat list arrives when the device is linked, later chats as messages arrive; reading on the phone resets a chat, and POST /messages/read lowers its count by the messages read (send only unread messages there: Botsab does not track which messages were already read). Each chat\'s lastMessage has its id and key: pass the key as quoted to reply to it, or to POST /messages/read.",
           curl: () => `curl "${b}/instances/${id}/chats?unread=true&type=direct" \\\n  ${h}`,
-        },
-        {
-          method: "POST", path: "/instances/:instanceId/chats/:jid/read",
-          description: "Mark a whole chat read, like opening it on the phone: marks it read on WhatsApp (it shows read on the phone too), sends read receipts for its unread messages Botsab still has in memory (24 h), and sets its unread count to 0. Use the jid from GET /chats. Returns syncedToPhone (with syncMode: message when synced with the last message's key, timeRange when only its time was known: WhatsApp accepted it, but may apply it less reliably), receiptsSent and receiptsMissing; 502 if WhatsApp refused (nothing changed, no receipts sent); 504 if it did not answer within 10 s (outcome unknown, it may still apply the read). Receipts are sent only after WhatsApp marked the chat read. A chat with no known message is only cleared in Botsab. Receipts only go to messages after the chat was last read. GET /chats also returns lastMessage.id and lastMessage.key, which POST /messages/read takes as is.",
-          curl: () => `curl -X POST "${b}/instances/${id}/chats/919876543210@s.whatsapp.net/read" \\\n  ${h}`,
         },
         {
           method: "POST", path: "/media/upload",
