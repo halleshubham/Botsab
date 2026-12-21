@@ -1,7 +1,7 @@
 import { AppError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { sessionManager } from "../sessions/manager.js";
-import { clearUnread, findChatRows, isListableChat, toPnJid } from "./chatStore.js";
+import { clearUnread, findChatRows, isListableChat, toPnJid, withChatLock } from "./chatStore.js";
 import { messageBuffer } from "./messageBuffer.js";
 import { withTimeout } from "../utils/timeout.js";
 
@@ -78,7 +78,9 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   let syncError: string | undefined;
   const otherSyncErrors: string[] = [];
   const cleared: typeof rows = [];
-  for (const r of rows) {
+  // the main chat first: if WhatsApp doesn't mark it read, nothing else is touched
+  for (const r of [chat, ...rows.filter((x) => x !== chat)]) {
+    if (r !== chat && !syncedToPhone && chat.last_message_at) break;
     if (!r.last_message_at) {
       cleared.push(r); // nothing WhatsApp could be told for this row
       continue;
@@ -102,7 +104,9 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
         syncMode = Array.isArray(lastMessages) ? "message" : "timeRange";
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const raw = err instanceof Error ? err.message : String(err);
+      // a timed-out request may still reach WhatsApp: its outcome is unknown
+      const message = /timed out/.test(raw) ? `${raw} (WhatsApp may still apply it; check before retrying)` : raw;
       if (r === chat) syncError = message;
       else otherSyncErrors.push(`${r.jid}: ${message}`);
       logger.warn({ instanceId, chat: rowJid, err }, "Could not mark chat read on WhatsApp");
@@ -137,7 +141,8 @@ export async function markChatRead(instanceId: string, raw: string): Promise<Cha
   // (unreadCount 0, emitOwnEvents), which zeroes the row through the normal
   // event path; clearUnread below treats that echo as a reset and keeps any
   // message that arrived since.
-  await clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version })));
+  await withChatLock(instanceId, () =>
+    clearUnread(instanceId, cleared.map((r) => ({ jid: r.jid, unread_count: r.unread_count, unread_version: r.unread_version }))));
 
   return {
     jid: chat.jid,

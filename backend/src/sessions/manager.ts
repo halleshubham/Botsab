@@ -18,7 +18,7 @@ import { enrichMessage, normalizeJid } from "../services/incoming.js";
 import { messageBuffer, toContextMessage } from "../services/messageBuffer.js";
 import { webhookDispatcher } from "../webhooks/dispatcher.js";
 import { resolveWaVersion } from "./waVersion.js";
-import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats } from "../services/chatStore.js";
+import { applyChatUpdates, deleteChats, recordMessage, upsertSyncedChats, withChatLock } from "../services/chatStore.js";
 import { saveContacts as saveContactsFor, updateContacts, type ContactLike } from "../services/contacts.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
@@ -244,7 +244,7 @@ class SessionManager {
           messageBuffer.add(instanceId, chat, item);
           if (!isCurrent()) continue; // logged out / replaced: don't recreate its chat list
           // Chat list: last message, and the chat's name/phone when we learn them
-          recordMessage(instanceId, {
+          withChatLock(instanceId, () => recordMessage(instanceId, {
             chat,
             chatAlt: (msg.key as typeof msg.key & { remoteJidAlt?: string }).remoteJidAlt ?? null,
             isGroup: chat.endsWith("@g.us"),
@@ -255,7 +255,7 @@ class SessionManager {
             senderPhone: item.senderPhone,
             id: item.id,
             participant: msg.key.participant ?? null,
-          }, ids).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
+          }, ids)).catch((err) => logger.warn({ instanceId, err }, "Could not record chat message"));
         }
       }
 
@@ -343,19 +343,19 @@ class SessionManager {
     socket.ev.on("messaging-history.set", async ({ chats, contacts }) => {
       await saveContacts(contacts ?? []);
       if (!isCurrent()) return;
-      await upsertSyncedChats(instanceId, chats ?? [], ids, "history").catch(logChatErr);
+      await withChatLock(instanceId, () => upsertSyncedChats(instanceId, chats ?? [], ids, "history")).catch(logChatErr);
     });
     socket.ev.on("chats.upsert", async (chats) => {
       if (!isCurrent()) return;
-      await upsertSyncedChats(instanceId, chats, ids, "upsert").catch(logChatErr);
+      await withChatLock(instanceId, () => upsertSyncedChats(instanceId, chats, ids, "upsert")).catch(logChatErr);
     });
     socket.ev.on("chats.update", async (updates) => {
       if (!isCurrent()) return;
-      await applyChatUpdates(instanceId, updates, ids).catch(logChatErr);
+      await withChatLock(instanceId, () => applyChatUpdates(instanceId, updates, ids)).catch(logChatErr);
     });
     socket.ev.on("chats.delete", async (jids) => {
       if (!isCurrent()) return;
-      await deleteChats(instanceId, jids, ids).catch(logChatErr);
+      await withChatLock(instanceId, () => deleteChats(instanceId, jids, ids)).catch(logChatErr);
     });
 
     socket.ev.on("contacts.update", async (updates) => {

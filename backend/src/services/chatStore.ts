@@ -21,6 +21,41 @@ const digits = (s: unknown) => String(s ?? "").replace(/\D/g, "");
 const phoneOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? digits(jid.split("@")[0].split(":")[0]) : null);
 const nowS = () => Math.floor(Date.now() / 1000);
 
+/**
+ * Chat-list writes of one instance run one at a time, in the order they were
+ * queued: Baileys emits events without waiting for async handlers, so
+ * otherwise a later event's write could land before an earlier one's.
+ */
+const chatQueues = new Map<string, Promise<unknown>>();
+export function withChatLock<T>(instanceId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = chatQueues.get(instanceId) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  chatQueues.set(instanceId, tail);
+  void tail.then(() => { if (chatQueues.get(instanceId) === tail) chatQueues.delete(instanceId); });
+  return run;
+}
+
+/**
+ * Our own reads (POST /chats/:jid/read): Baileys echoes them back as a
+ * chats.update with unreadCount 0, possibly after a newer message was
+ * counted. The first such 0 within a short while only applies if the
+ * chat's count hasn't changed since our read; later reads apply normally.
+ */
+const OWN_READ_ECHO_MS = 10_000;
+const ownReads = new Map<string, { version: number; until: number }>();
+export function noteOwnRead(instanceId: string, jid: string, version: number): void {
+  ownReads.set(`${instanceId}|${jid}`, { version, until: Date.now() + OWN_READ_ECHO_MS });
+}
+/** The version our own read left, once: the first 0 after it is taken as its echo. */
+function takeOwnRead(instanceId: string, jid: string): number | null {
+  const k = `${instanceId}|${jid}`;
+  const o = ownReads.get(k);
+  if (!o) return null;
+  ownReads.delete(k);
+  return o.until < Date.now() ? null : o.version;
+}
+
 /** Baileys' LID mapping store, both ways (local lookups only). */
 export type IdResolver = {
   pnForLid?: (lid: string) => Promise<string | null>;
@@ -206,8 +241,11 @@ export async function applyChatUpdates(instanceId: string, updates: ChatChange[]
     const counted = change !== null && change !== undefined;
     const merge: Record<string, unknown> = { updated_at: new Date() };
     if (counted) {
+      const own = change === 0 ? takeOwnRead(instanceId, jid) : null;
       merge.unread_count =
         change > 0 ? db.raw("GREATEST(chats.unread_count, 0) + ?", [change])
+        // the echo of our own read: only if nothing changed since that read
+        : change === 0 && own !== null ? db.raw("CASE WHEN chats.unread_version = ? THEN 0 ELSE chats.unread_count END", [own])
         : change === 0 ? 0
         : db.raw("CASE WHEN chats.unread_count > 0 THEN chats.unread_count ELSE -1 END");
       merge.unread_changed_at = nowS();
@@ -262,7 +300,8 @@ export async function recordMessage(
     })
     .onConflict(["instance_id", "jid"])
     .merge({
-      // only move forward: an older message (e.g. from offline delivery) doesn't replace a newer one
+      // only move forward: an older message (e.g. from offline delivery) doesn't replace a newer one.
+      // WhatsApp times are whole seconds: within one second the later-arriving message counts as last.
       last_message_text: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_text ELSE chats.last_message_text END"),
       last_message_from_me: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_from_me ELSE chats.last_message_from_me END"),
       last_message_id: db.raw("CASE WHEN chats.last_message_at IS NULL OR excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_id ELSE chats.last_message_id END"),
@@ -416,7 +455,7 @@ export async function clearUnread(
   for (const r of rows) {
     const before = Math.max(r.unread_count, 0);
     const v = Number(r.unread_version);
-    await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
+    const [after] = await db("chats").where({ instance_id: instanceId, jid: r.jid }).update({
       unread_count: db.raw(
         `CASE WHEN unread_version = ? THEN 0
               WHEN unread_reset_version > ? THEN unread_count
@@ -428,6 +467,7 @@ export async function clearUnread(
       unread_reset_version: db.raw("unread_version + 1"),
       last_read_at: nowS(),
       updated_at: new Date(),
-    });
+    }, ["jid", "unread_version"]);
+    if (after) noteOwnRead(instanceId, after.jid, Number(after.unread_version));
   }
 }
