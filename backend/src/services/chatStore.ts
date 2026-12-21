@@ -144,7 +144,8 @@ export async function upsertSyncedChats(
   for (const [k, list] of groups) {
     const [hasUnread, hasArchived] = k.split(":").map((v) => v === "true");
     // A sync that knows of a newer message than ours doesn't say which one:
-    // forget the older message's key and text rather than pair them with the newer time
+    // forget the older message's key rather than pair it with the newer time
+    // (the preview text stays: it's still the newest text we know)
     const newer = "COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)";
     const merge: Record<string, unknown> = {
       name: db.raw("COALESCE(excluded.name, chats.name)"),
@@ -152,8 +153,6 @@ export async function upsertSyncedChats(
       last_message_id: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_id END`),
       last_message_key_jid: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_key_jid END`),
       last_message_participant: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_participant END`),
-      last_message_text: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_text END`),
-      last_message_from_me: db.raw(`CASE WHEN ${newer} THEN NULL ELSE chats.last_message_from_me END`),
       last_message_at: db.raw("GREATEST(chats.last_message_at, excluded.last_message_at)"),
       updated_at: db.raw("excluded.updated_at"),
     };
@@ -235,7 +234,10 @@ export async function recordMessage(
     .insert({
       instance_id: instanceId, jid: chat, phone: m.isGroup ? null : phoneOf(chat), name, is_group: m.isGroup, unread_count: 0,
       last_message_at: at, last_message_text: m.text, last_message_from_me: m.fromMe,
-      last_message_id: m.id ?? null, last_message_key_jid: m.chat, last_message_participant: m.isGroup && !m.fromMe ? m.participant ?? null : null,
+      // the key only with the message's own time (marking read sends both together)
+      last_message_id: m.timestamp ? m.id ?? null : null,
+      last_message_key_jid: m.timestamp ? m.chat : null,
+      last_message_participant: m.timestamp && m.isGroup && !m.fromMe ? m.participant ?? null : null,
       updated_at: new Date(),
     })
     .onConflict(["instance_id", "jid"])
