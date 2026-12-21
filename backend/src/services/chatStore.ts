@@ -1,5 +1,6 @@
 import { db } from "../db/index.js";
 import { config } from "../config.js";
+import { deleteMessages } from "./messageStore.js";
 import { logger } from "../utils/logger.js";
 
 // Chat list with unread counts, built from Baileys' chat events:
@@ -301,8 +302,10 @@ export async function markChatsRead(instanceId: string, readPerChat: Record<stri
 
 export async function deleteChats(instanceId: string, jids?: string[], ids?: IdResolver): Promise<void> {
   const q = db("chats").where({ instance_id: instanceId });
-  if (jids) q.whereIn("jid", await bothForms(instanceId, jids, ids));
+  const forms = jids ? await bothForms(instanceId, jids, ids) : undefined;
+  if (forms) q.whereIn("jid", forms);
   await q.delete();
+  await deleteMessages(instanceId, forms);
 }
 
 export async function listChats(instanceId: string, opts: { unread: boolean; type: ChatType; limit: number; includeArchived: boolean }) {

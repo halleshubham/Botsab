@@ -634,7 +634,7 @@ export function createBotsabMcpServer(userId: string): McpServer {
 
   server.tool(
     "get_chat_messages",
-    "A chat's recent messages, oldest first, each with a key to quote in a reply. From Botsab's memory only: the last 50 messages per chat, 24 h, since Botsab last started (older messages aren't available).",
+    "A chat's recent messages, oldest first, each with a key to quote in a reply. Includes messages from before Botsab connected (synced from the phone). Botsab keeps the last 50 messages per chat for 30 days.",
     {
       instanceId: z.string().describe("Instance ID"),
       jid: z.string().describe("Chat ID from list_chats (…@s.whatsapp.net, …@lid or …@g.us)"),
