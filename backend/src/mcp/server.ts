@@ -13,6 +13,7 @@ import {
 } from "../webhooks/store.js";
 import { listChats } from "../services/chatStore.js";
 import { chatMessages } from "../services/chatMessages.js";
+import { downloadMedia, findMedia, MediaError } from "../services/mediaDownload.js";
 import { markReadAfterReply } from "../services/chatRead.js";
 import {
   enqueueCampaign,
@@ -634,7 +635,7 @@ export function createBotsabMcpServer(userId: string): McpServer {
 
   server.tool(
     "get_chat_messages",
-    "A chat's recent messages, oldest first, each with a key to quote in a reply. Includes messages from before Botsab connected (synced from the phone). Botsab keeps the last 50 messages per chat for 30 days.",
+    "A chat's recent messages, oldest first, each with a key to quote in a reply. Includes messages from before Botsab connected (synced from the phone). Botsab keeps the last 50 messages per chat for 30 days. Links come with their preview (link.title/description); for media with mediaAvailable: true, call get_media to see it. A message marked undecryptable must be read in WhatsApp.",
     {
       instanceId: z.string().describe("Instance ID"),
       jid: z.string().describe("Chat ID from list_chats (…@s.whatsapp.net, …@lid or …@g.us)"),
@@ -646,6 +647,39 @@ export function createBotsabMcpServer(userId: string): McpServer {
         const result = await chatMessages(instanceId, jid, limit ?? 20);
         return result ? ok(result) : err("Not a chat ID");
       } catch (e) { return err((e as Error).message); }
+    }
+  );
+
+  // Images the model can look at (Claude's image formats, under its size limit)
+  const VIEWABLE_IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+  const MAX_VIEWABLE_IMAGE_BYTES = 3_750_000;
+
+  server.tool(
+    "get_media",
+    "The file of a media message from get_chat_messages (one with mediaAvailable: true). Images and stickers are returned as an image you can look at; for video, audio and documents you get the file's details (download it with POST /instances/:id/messages/media and {\"messageId\"}).",
+    {
+      instanceId: z.string().describe("Instance ID"),
+      messageId: z.string().describe("The message's id (key.id) from get_chat_messages"),
+    },
+    async ({ instanceId, messageId }) => {
+      try {
+        await ownsInstance(userId, instanceId);
+        const message = await findMedia(instanceId, messageId);
+        if (!message) return err("No downloadable media for this message (not a media message, or no longer stored)");
+        const { buffer, info } = await downloadMedia(instanceId, message);
+        const mimeType = (info.mimetype ?? "").split(";")[0].trim();
+        if ((info.type === "image" || info.type === "sticker") && VIEWABLE_IMAGE_TYPES.includes(mimeType) && buffer.length <= MAX_VIEWABLE_IMAGE_BYTES) {
+          return {
+            content: [
+              { type: "image" as const, data: buffer.toString("base64"), mimeType },
+              { type: "text" as const, text: JSON.stringify({ ...info, size: buffer.length }) },
+            ],
+          };
+        }
+        return ok({ ...info, size: buffer.length, note: "Not viewable here: download it with POST /instances/:id/messages/media and {\"messageId\"}" });
+      } catch (e) {
+        return err(e instanceof MediaError ? e.message : (e as Error).message);
+      }
     }
   );
 

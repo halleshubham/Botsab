@@ -7,9 +7,8 @@ import { sessionManager } from "../sessions/manager.js";
 import { config } from "../config.js";
 import { buildMentions } from "../services/mentions.js";
 import { downloadVideo, prepareVideoForWhatsApp } from "../services/videoMeta.js";
-import { downloadMediaMessage, type proto } from "@whiskeysockets/baileys";
-import pino from "pino";
-import { assertDownloadableMedia, describeMedia, quotedOption } from "../services/incoming.js";
+import { quotedOption, type DownloadableMessage } from "../services/incoming.js";
+import { downloadMedia, findMedia, MediaError } from "../services/mediaDownload.js";
 import { messageBuffer, MAX_MESSAGES_PER_CHAT } from "../services/messageBuffer.js";
 import { markChatsRead } from "../services/chatStore.js";
 import { markReadAfterReply } from "../services/chatRead.js";
@@ -175,12 +174,13 @@ router.post("/react", async (req: Request, res: Response) => {
   }
 });
 
-// Download the file from a received message. Send back `message` from the
-// message.received webhook, or `enriched.quoted.message` for the file someone
-// replied to. Botsab decrypts it and returns the raw bytes; nothing is stored.
-const MAX_MEDIA_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+// Download the file from a received message: pass `messageId` (from
+// GET /chats/:jid/messages, the webhook or /messages/context - Botsab looks it
+// up), or send back `message` from the message.received webhook /
+// `enriched.quoted.message`. Returns the raw bytes; nothing is stored.
 router.post("/media", async (req: Request, res: Response) => {
   const body = z.object({
+    messageId: z.string().min(1).max(200).optional(),
     message: z.object({
       key: z.object({
         remoteJid: z.string().min(1),
@@ -189,42 +189,24 @@ router.post("/media", async (req: Request, res: Response) => {
         fromMe: z.boolean().optional().nullable(),
       }).passthrough(),
       message: z.record(z.any()),
-    }).passthrough(),
-  }).parse(req.body);
+    }).passthrough().optional(),
+  }).refine((b) => b.messageId || b.message, { message: "Pass messageId or message" }).parse(req.body);
 
-  const meta = sessionManager.getSession(req.params.instanceId);
-  if (!meta || meta.status !== "connected") {
-    return res.status(400).json({ error: "Instance not connected" });
-  }
-
-  const content = body.message.message as proto.IMessage;
-  try {
-    assertDownloadableMedia(content);
-  } catch (err: unknown) {
-    return res.status(400).json({ error: err instanceof Error ? err.message : "Not a media message" });
-  }
-  const info = describeMedia(content)!;
-  if (info.size && info.size > MAX_MEDIA_DOWNLOAD_BYTES) {
-    return res.status(413).json({ error: "File is larger than 100 MB" });
-  }
+  const message = body.message
+    ? (body.message as unknown as DownloadableMessage)
+    : await findMedia(req.params.instanceId, body.messageId!);
+  if (!message) return res.status(404).json({ error: "No downloadable media for this message (not a media message, or no longer stored)" });
 
   try {
-    const buffer = await downloadMediaMessage(
-      body.message as Parameters<typeof downloadMediaMessage>[0],
-      "buffer",
-      {},
-      // Old media is no longer on WhatsApp's servers; ask the sender's phone to re-upload it
-      { logger: pino({ level: "silent" }), reuploadRequest: meta.socket.updateMediaMessage }
-    );
-    const fileName = (info.fileName ?? `${info.type}-${body.message.key.id}`).replace(/[^\w.\- ]+/g, "_");
+    const { buffer, info } = await downloadMedia(req.params.instanceId, message);
+    const fileName = (info.fileName ?? `${info.type}-${message.key.id}`).replace(/[^\w.\- ]+/g, "_");
     res.setHeader("Content-Type", info.mimetype ?? "application/octet-stream");
     res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
     res.setHeader("X-Media-Type", info.type);
     res.send(buffer);
   } catch (err: unknown) {
-    res.status(502).json({
-      error: `Could not download media: ${err instanceof Error ? err.message : "unknown error"}. It may have expired on WhatsApp's servers.`,
-    });
+    if (err instanceof MediaError) return res.status(err.status).json({ error: err.message });
+    throw err;
   }
 });
 

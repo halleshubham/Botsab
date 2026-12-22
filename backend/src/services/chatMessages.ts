@@ -30,19 +30,22 @@ export async function chatMessages(instanceId: string, rawJid: string, limit: nu
   }
 
   const n = Math.min(Math.max(limit, 1), Math.max(MAX_MESSAGES_PER_CHAT, config.messageHistoryPerChat));
-  type Out = StoredMessage & { message?: ContextMessage["message"]; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } };
+  // media: `mediaAvailable` says the file can be fetched (get_media / POST /messages/media with messageId)
+  type Out = StoredMessage & { mediaAvailable?: boolean; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } };
   const keyOf = (form: string, m: StoredMessage, participant?: string | null) => ({
     remoteJid: form, id: m.id, fromMe: m.fromMe,
     ...(isGroup && !m.fromMe && (participant || m.senderId) ? { participant: participant || m.senderId } : {}),
   });
-  // in-memory messages first: they can still be downloaded (media)
+  // in-memory messages first (newest details)
   const all: Out[] = [];
   for (const form of forms) {
-    for (const m of messageBuffer.recent(instanceId, form, n)) all.push({ ...m, key: keyOf(form, m) });
+    for (const { message, ...m } of messageBuffer.recent(instanceId, form, n)) {
+      all.push({ ...m, ...(m.media ? { mediaAvailable: !!message } : {}), key: keyOf(form, m) });
+    }
   }
   // then the stored history (survives restarts, includes synced history)
   for (const s of await storedMessages(instanceId, [...forms], n)) {
-    all.push({ ...s.item, key: keyOf(s.chatJid, s.item, s.participant) });
+    all.push({ ...s.item, ...(s.item.media ? { mediaAvailable: s.hasMedia } : {}), key: keyOf(s.chatJid, s.item, s.participant) });
   }
   const seen = new Set<string>();
   const messages = all
@@ -56,6 +59,6 @@ export async function chatMessages(instanceId: string, rawJid: string, limit: nu
     unreadCount: chat ? Math.max(chat.unread_count, 0) : 0,
     messages,
     // where these come from, so callers know what may be missing
-    source: `stored: up to ${config.messageHistoryPerChat} messages per chat, ${config.messageRetentionDays} days; media downloadable only for messages received since Botsab last started`,
+    source: `stored: up to ${config.messageHistoryPerChat} messages per chat, ${config.messageRetentionDays} days`,
   };
 }
