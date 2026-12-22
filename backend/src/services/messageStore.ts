@@ -1,13 +1,15 @@
+import { BufferJSON } from "@whiskeysockets/baileys";
 import { db } from "../db/index.js";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 import type { ContextMessage } from "./messageBuffer.js";
+import type { DownloadableMessage } from "./incoming.js";
 
 /**
  * Stored message history: the newest `messageHistoryPerChat` messages of each
  * chat, for `messageRetentionDays`. Holds what the API returns (text, sender,
- * media details) without the raw message, so media can't be downloaded from
- * a stored message - only from one still in the in-memory buffer.
+ * media details, link previews) and, for media, what a download needs (no
+ * thumbnail, no file).
  */
 
 export type StoredMessage = Omit<ContextMessage, "message">;
@@ -47,12 +49,13 @@ async function writeMessages(
       return {
         instance_id: instanceId, chat_jid: chatJid, msg_id: item.id, from_me: item.fromMe,
         participant: participant ?? null, ts: item.timestamp, data: JSON.stringify(data),
+        media: item.message ? JSON.stringify(item.message, BufferJSON.replacer) : null,
       };
     });
   if (rows.length === 0) return;
   await db.transaction(async (trx) => {
     await trx("chat_messages").insert(rows)
-      .onConflict(["instance_id", "chat_jid", "msg_id"]).merge(["from_me", "participant", "ts", "data"]);
+      .onConflict(["instance_id", "chat_jid", "msg_id"]).merge(["from_me", "participant", "ts", "data", "media"]);
     // keep the newest N of this chat
     await trx.raw(
       `DELETE FROM chat_messages WHERE instance_id = ? AND chat_jid = ? AND msg_id NOT IN (
@@ -85,12 +88,20 @@ export async function storedMessages(
   instanceId: string,
   chatJids: string[],
   n: number
-): Promise<{ chatJid: string; participant: string | null; item: StoredMessage }[]> {
+): Promise<{ chatJid: string; participant: string | null; hasMedia: boolean; item: StoredMessage }[]> {
   if (chatJids.length === 0 || n <= 0) return [];
   const rows = await db("chat_messages")
+    .select("chat_jid", "participant", "data", db.raw("media IS NOT NULL AS has_media"))
     .where({ instance_id: instanceId }).whereIn("chat_jid", chatJids)
     .orderByRaw("ts DESC NULLS LAST, created_at DESC").limit(n);
-  return rows.reverse().map((r) => ({ chatJid: r.chat_jid, participant: r.participant, item: r.data as StoredMessage }));
+  return rows.reverse().map((r) => ({ chatJid: r.chat_jid, participant: r.participant, hasMedia: !!r.has_media, item: r.data as StoredMessage }));
+}
+
+/** A stored message's downloadable media, by message id */
+export async function storedMedia(instanceId: string, messageId: string): Promise<DownloadableMessage | null> {
+  const row = await db("chat_messages").select("media")
+    .where({ instance_id: instanceId, msg_id: messageId }).whereNotNull("media").first();
+  return row ? (JSON.parse(row.media, BufferJSON.reviver) as DownloadableMessage) : null;
 }
 
 /** Remove stored messages: all of an instance's, or those of some chats. */

@@ -1,5 +1,5 @@
-import type { WAMessage } from "@whiskeysockets/baileys";
-import { describeMedia, enrichMessage, type DownloadableMessage, type MediaInfo } from "./incoming.js";
+import { WAMessageStubType, type WAMessage } from "@whiskeysockets/baileys";
+import { compactMediaContent, enrichMessage, linkPreviewOf, type DownloadableMessage, type LinkPreview, type MediaInfo } from "./incoming.js";
 
 // Short-lived, in-memory record of recent messages per chat, so a tagged
 // request can be handed to an automation with the conversation around it
@@ -22,6 +22,10 @@ export interface ContextMessage {
   media: MediaInfo | null;
   /** id of the message this one replied to, if any */
   replyTo: string | null;
+  /** title and description of a shared link's preview */
+  link?: LinkPreview;
+  /** WhatsApp couldn't decrypt it here (the phone is asked to resend it): open WhatsApp to read it */
+  undecryptable?: boolean;
   /** Present for media messages: POST to /instances/:id/messages/media to download the file */
   message?: DownloadableMessage;
 }
@@ -32,7 +36,19 @@ interface Entry { at: number; item: ContextMessage }
 const SKIP_TYPES = ["protocolMessage", "reactionMessage", "senderKeyDistributionMessage", "pollUpdateMessage"];
 
 export function toContextMessage(msg: WAMessage, botIds: { jid: string; lid?: string | null }): ContextMessage | null {
-  if (!msg.key.id || !msg.message) return null;
+  if (!msg.key.id) return null;
+  if (!msg.message) {
+    // couldn't be decrypted: keep a placeholder so callers know a message is there
+    // (the resent message, if it comes, replaces it)
+    if (msg.messageStubType !== WAMessageStubType.CIPHERTEXT) return null;
+    const e = enrichMessage(msg, botIds);
+    const fromMe = !!msg.key.fromMe;
+    return {
+      id: msg.key.id, fromMe, senderId: fromMe ? botIds.jid : e.senderId, senderPhone: fromMe ? null : e.senderPhone,
+      senderName: fromMe ? null : e.senderName, timestamp: e.timestamp, text: "[couldn't be decrypted - open WhatsApp to read it]",
+      mentions: [], media: null, replyTo: null, undecryptable: true,
+    };
+  }
   const keys = Object.keys(msg.message).filter((k) => k !== "messageContextInfo");
   if (keys.length === 0 || keys.every((k) => SKIP_TYPES.includes(k))) return null;
 
@@ -50,10 +66,14 @@ export function toContextMessage(msg: WAMessage, botIds: { jid: string; lid?: st
     media: e.media,
     replyTo: e.quoted?.id ?? null,
   };
-  if (describeMedia(msg.message)) {
+  const link = linkPreviewOf(msg.message);
+  if (link) item.link = link;
+  // what a download needs, without thumbnails (kept small: it's held and stored)
+  const media = compactMediaContent(msg.message);
+  if (media) {
     item.message = {
       key: { remoteJid: e.remoteJid, id: msg.key.id, fromMe, ...(msg.key.participant ? { participant: msg.key.participant } : {}) },
-      message: msg.message,
+      message: media,
     };
   }
   return item;
@@ -94,6 +114,15 @@ export class MessageBuffer {
   recent(instanceId: string, chatJid: string, n: number): ContextMessage[] {
     const list = this.fresh(this.chats.get(instanceId)?.get(chatJid) ?? []);
     return n > 0 ? list.slice(-n).map((e) => e.item) : [];
+  }
+
+  /** A message still in memory, by its id (any chat of the instance) */
+  find(instanceId: string, messageId: string): ContextMessage | null {
+    for (const list of this.chats.get(instanceId)?.values() ?? []) {
+      const hit = this.fresh(list).find((e) => e.item.id === messageId);
+      if (hit) return hit.item;
+    }
+    return null;
   }
 
   clear(instanceId: string): void {

@@ -198,3 +198,25 @@ export function quotedOption(chatJid: string, quote: QuoteRef | undefined): { qu
     },
   };
 }
+
+export interface LinkPreview { url: string | null; title: string | null; description: string | null }
+
+/** The link preview WhatsApp attached to a text message (title and description of the page) */
+export function linkPreviewOf(raw: proto.IMessage | null | undefined): LinkPreview | null {
+  const t = normalizeMessageContent(raw)?.extendedTextMessage;
+  if (!t || !(t.title || t.description || t.matchedText)) return null;
+  return { url: t.matchedText || null, title: t.title || null, description: t.description || null };
+}
+
+/**
+ * Just the media part of a message, without thumbnails: all a download
+ * needs (url, directPath, mediaKey, hashes) and small enough to keep.
+ */
+export function compactMediaContent(raw: proto.IMessage | null | undefined): proto.IMessage | null {
+  const content = normalizeMessageContent(raw);
+  const key = mediaKeyOf(content);
+  if (!content || !key) return null;
+  const { jpegThumbnail: _t, thumbnailDirectPath: _d, thumbnailSha256: _s, thumbnailEncSha256: _e, contextInfo: _c, ...media } =
+    content[key] as Record<string, unknown>;
+  return { [key]: media } as proto.IMessage;
+}
