@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { downloadMediaMessage, generateWAMessage, prepareWAMessageMedia, type proto, type WAMessage } from "@whiskeysockets/baileys";
-import { assertDownloadableMedia, enrichMessage, extractQuoted, quotedOption } from "../src/services/incoming.js";
+import { assertDownloadableMedia, enrichMessage, extractQuoted, quotedOption, sharedContactsOf } from "../src/services/incoming.js";
 
 const BOT = { jid: "919000000000:5@s.whatsapp.net", lid: "111111:5@lid" };
 const GROUP = "120363000000000001@g.us";
@@ -133,4 +133,13 @@ test("quotedOption turns a send into a reply to that message", async () => {
   assert.equal(ctx?.stanzaId, "FILE1");
   assert.equal(ctx?.participant, "919822222222@s.whatsapp.net");
   assert.equal(ctx?.quotedMessage?.conversation, "the original");
+});
+
+test("shared contact cards: name and numbers from one card and from several", () => {
+  const vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Rajesh Gaikwad\nTEL;type=CELL;waid=918308315834:+91 83083 15834\nEND:VCARD";
+  assert.deepEqual(sharedContactsOf({ contactMessage: { displayName: "Rajesh Gaikwad", vcard } }), [{ name: "Rajesh Gaikwad", phones: ["918308315834"] }]);
+  const two = sharedContactsOf({ contactsArrayMessage: { contacts: [
+    { displayName: "A", vcard: "BEGIN:VCARD\nTEL:+91 98765 43210\nTEL:+91 98765 43210\nEND:VCARD" }, { displayName: "B", vcard: "BEGIN:VCARD\nEND:VCARD" }] } });
+  assert.deepEqual(two, [{ name: "A", phones: ["919876543210"] }, { name: "B", phones: [] }]);
+  assert.equal(sharedContactsOf({ conversation: "hi" }), null);
 });
