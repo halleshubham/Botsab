@@ -220,3 +220,30 @@ export function compactMediaContent(raw: proto.IMessage | null | undefined): pro
     content[key] as Record<string, unknown>;
   return { [key]: media } as proto.IMessage;
 }
+
+export interface SharedContact { name: string | null; phones: string[] }
+
+/** Phone numbers in a vCard (TEL lines; WhatsApp puts the plain number in the waid parameter), digits only */
+function vcardPhones(vcard: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const line of (vcard ?? "").split(/\r?\n/)) {
+    if (!/^(item\d+\.)?TEL/i.test(line)) continue;
+    const waid = line.match(/waid=(\d+)/i)?.[1];
+    const digits = waid ?? line.slice(line.indexOf(":") + 1).replace(/\D/g, "");
+    if (digits.length >= 7 && !out.includes(digits)) out.push(digits);
+  }
+  return out;
+}
+
+/** The contact cards (vCards) attached to a message: one card, or several shared at once */
+export function sharedContactsOf(raw: proto.IMessage | null | undefined): SharedContact[] | null {
+  const m = normalizeMessageContent(raw);
+  const cards = [
+    ...(m?.contactMessage ? [m.contactMessage] : []),
+    ...(m?.contactsArrayMessage?.contacts ?? []),
+  ];
+  const out = cards
+    .map((c) => ({ name: c.displayName || null, phones: vcardPhones(c.vcard) }))
+    .filter((c) => c.name || c.phones.length);
+  return out.length ? out : null;
+}

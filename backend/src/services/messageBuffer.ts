@@ -1,5 +1,5 @@
 import { WAMessageStubType, type WAMessage } from "@whiskeysockets/baileys";
-import { compactMediaContent, enrichMessage, linkPreviewOf, type DownloadableMessage, type LinkPreview, type MediaInfo } from "./incoming.js";
+import { compactMediaContent, enrichMessage, linkPreviewOf, sharedContactsOf, type DownloadableMessage, type LinkPreview, type MediaInfo, type SharedContact } from "./incoming.js";
 
 // Short-lived, in-memory record of recent messages per chat, so a tagged
 // request can be handed to an automation with the conversation around it
@@ -24,6 +24,8 @@ export interface ContextMessage {
   replyTo: string | null;
   /** title and description of a shared link's preview */
   link?: LinkPreview;
+  /** contact cards (vCards) shared in the message: name and phone numbers */
+  contacts?: SharedContact[];
   /** WhatsApp couldn't decrypt it here (the phone is asked to resend it): open WhatsApp to read it */
   undecryptable?: boolean;
   /** Present for media messages: POST to /instances/:id/messages/media to download the file */
@@ -68,6 +70,8 @@ export function toContextMessage(msg: WAMessage, botIds: { jid: string; lid?: st
   };
   const link = linkPreviewOf(msg.message);
   if (link) item.link = link;
+  const contacts = sharedContactsOf(msg.message);
+  if (contacts) item.contacts = contacts;
   // what a download needs, without thumbnails (kept small: it's held and stored)
   const media = compactMediaContent(msg.message);
   if (media) {
