@@ -57,3 +57,13 @@ test("Baileys turns both flags into the WhatsApp mention fields", async () => {
   assert.equal(ctx?.nonJidMentions, 1);
   assert.deepEqual(ctx?.mentionedJid, ["222222@lid", "919811111111@s.whatsapp.net"]);
 });
+
+test("explicit mentions tag only the listed people, and combine with tagAll without duplicates", async () => {
+  const sock = fakeSocket();
+  const jid = "120363000000000004@g.us";
+  assert.deepEqual(await buildMentions(sock as never, jid, { mentions: ["222222@lid", "222222@lid"] }), { mentions: ["222222@lid"] });
+  assert.equal(sock.calls, 0);
+  const both = await buildMentions(sock as never, jid, { mentions: ["222222@lid"], tagAll: true });
+  assert.deepEqual(both, { mentions: ["222222@lid", "919811111111@s.whatsapp.net"] });
+  assert.deepEqual(await buildMentions(sock as never, "919811111111@s.whatsapp.net", { mentions: ["222222@lid"] }), {});
+});

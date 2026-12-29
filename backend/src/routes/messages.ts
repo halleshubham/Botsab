@@ -24,8 +24,9 @@ router.use(requireInstanceOwner);
 const jidSchema = z.string().regex(/^[^@]+@(s\.whatsapp\.net|g\.us|lid)$/, "Invalid JID format");
 
 // Group-only mention options (ignored for individual chats): mentionAll is
-// WhatsApp's native @all, tagAll mentions every member individually
-const mentionFields = { mentionAll: z.boolean().optional(), tagAll: z.boolean().optional() };
+// WhatsApp's native @all, tagAll mentions every member individually, mentions
+// tags only the listed people (put "@<number>" for each in the text)
+const mentionFields = { mentionAll: z.boolean().optional(), tagAll: z.boolean().optional(), mentions: z.array(jidSchema).max(50).optional() };
 
 // Reply to a specific message: id from the webhook's enriched.id (or enriched.quoted.id);
 // participant = its sender in groups; message = its content for the quote preview

@@ -6,6 +6,8 @@ export interface MentionOptions {
   mentionAll?: boolean;
   /** Mention every participant individually (works on every client) */
   tagAll?: boolean;
+  /** Mention only these people (their LID or phone JIDs); the text should contain "@<number part of the JID>" for each */
+  mentions?: string[];
 }
 
 const PARTICIPANTS_TTL_MS = 5 * 60 * 1000;
@@ -36,12 +38,13 @@ export async function buildMentions(
   jid: string,
   opts: MentionOptions
 ): Promise<{ mentions?: string[]; mentionAll?: boolean }> {
-  if (!jid.endsWith("@g.us") || (!opts.mentionAll && !opts.tagAll)) return {};
+  if (!jid.endsWith("@g.us") || (!opts.mentionAll && !opts.tagAll && !opts.mentions?.length)) return {};
   const extra: { mentions?: string[]; mentionAll?: boolean } = {};
   if (opts.mentionAll) extra.mentionAll = true;
+  if (opts.mentions?.length) extra.mentions = [...new Set(opts.mentions)];
   if (opts.tagAll) {
     try {
-      extra.mentions = await groupParticipantJids(socket, jid);
+      extra.mentions = [...new Set([...(extra.mentions ?? []), ...(await groupParticipantJids(socket, jid))])];
     } catch (err) {
       logger.warn({ jid, err: err instanceof Error ? err.message : err }, "tagAll: could not load group members, sending without them");
     }
