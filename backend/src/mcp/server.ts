@@ -13,6 +13,7 @@ import {
 } from "../webhooks/store.js";
 import { listChats } from "../services/chatStore.js";
 import { chatMessages } from "../services/chatMessages.js";
+import { buildMentions } from "../services/mentions.js";
 import { downloadMedia, findMedia, MediaError } from "../services/mediaDownload.js";
 import { markReadAfterReply } from "../services/chatRead.js";
 import {
@@ -126,8 +127,10 @@ export function createBotsabMcpServer(userId: string): McpServer {
       mimetype: z.string().optional().describe("MIME type (for document)"),
       ptt: z.boolean().optional().describe("Push-to-talk audio (for audio)"),
       markRead: z.boolean().optional().describe("After sending, mark this chat read (it shows read on the phone; its unread count becomes 0). Default true; false leaves the chat as it is"),
+      mentions: z.array(z.string().regex(/^(\d+|[^@\s]+@(s\.whatsapp\.net|lid))$/, "A phone number or a …@s.whatsapp.net / …@lid JID")).max(50).optional()
+        .describe("Group messages only (text, image, video): tag these people - their JID (…@s.whatsapp.net or …@lid, e.g. a sender's key.participant) or phone number. Put \"@<number part>\" for each in the text or caption so the tag shows, e.g. \"@919876543210 please check\". Ignored in direct chats"),
     },
-    async ({ instanceId, to, type, text, url, caption, filename, mimetype, ptt, markRead }) => {
+    async ({ instanceId, to, type, text, url, caption, filename, mimetype, ptt, markRead, mentions }) => {
       try {
         await ownsInstance(userId, instanceId);
         const meta = connectedSession(instanceId);
@@ -156,6 +159,11 @@ export function createBotsabMcpServer(userId: string): McpServer {
             if (!url) return err("url is required for type=video");
             content = { video: { url }, caption };
             break;
+        }
+
+        if (mentions?.length && (type === "text" || type === "image" || type === "video")) {
+          const jids = mentions.map((m) => (m.includes("@") ? m : `${m}@s.whatsapp.net`));
+          Object.assign(content, await buildMentions(meta.socket, jid, { mentions: jids }));
         }
 
         const result = await meta.socket.sendMessage(
