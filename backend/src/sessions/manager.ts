@@ -135,7 +135,13 @@ class SessionManager {
       logger: pino({ level: "silent" }),
       browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: false,
-      generateHighQualityLinkPreview: false,
+      // Large link-preview card (the page's image, uploaded to WhatsApp) instead of
+      // a small thumbnail; costs an image upload per message with a link
+      generateHighQualityLinkPreview: config.linkPreviewHighQuality,
+      // Link previews: sites like Instagram answer a request with no user agent
+      // with an "Update your browser" page (that title, no thumbnail). Identify
+      // as WhatsApp, which they serve preview tags to.
+      options: { headers: { "user-agent": config.linkPreviewUserAgent } },
       cachedGroupMetadata: async (jid) => groupCache.get(jid) as Awaited<ReturnType<typeof socket.groupMetadata>> | undefined,
       // Retry resends: when a recipient can't decrypt a message we sent,
       // Baileys sends it again from its in-memory cache of recent sends, kept
