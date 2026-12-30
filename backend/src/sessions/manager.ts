@@ -135,7 +135,9 @@ class SessionManager {
       logger: pino({ level: "silent" }),
       browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: false,
-      generateHighQualityLinkPreview: false,
+      // Large link-preview card (the page's image, uploaded to WhatsApp) instead of
+      // a small thumbnail; costs an image upload per message with a link
+      generateHighQualityLinkPreview: config.linkPreviewHighQuality,
       // Link previews: sites like Instagram answer a request with no user agent
       // with an "Update your browser" page (that title, no thumbnail). Identify
       // as WhatsApp, which they serve preview tags to.

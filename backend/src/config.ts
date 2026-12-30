@@ -19,6 +19,8 @@ export const config = {
   messageRetentionDays: parseInt(process.env.MESSAGE_RETENTION_DAYS ?? "30"),
   // User agent for fetching link previews of URLs in sent messages
   linkPreviewUserAgent: process.env.LINK_PREVIEW_USER_AGENT || "WhatsApp/2.24.25.78 A",
+  // Large link-preview cards (uploads the page's image with each message); "false" for small thumbnails
+  linkPreviewHighQuality: process.env.LINK_PREVIEW_HIGH_QUALITY !== "false",
   rateLimitWindowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? "60000"),
   rateLimitMax: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS ?? "100"),
   webhookTimeoutMs: parseInt(process.env.WEBHOOK_TIMEOUT_MS ?? "10000"),
